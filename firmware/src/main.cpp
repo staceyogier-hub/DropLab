@@ -46,6 +46,7 @@
 #include "core/node_state.h"
 #include "core/radio_link.h"
 #include "core/timebase.h"
+#include "drivers/ads1220_load_adc.h"
 #include "drivers/battery_adc.h"
 #include "drivers/rfm95_radio.h"
 #include "drivers/sd_log_sink.h"
@@ -89,6 +90,14 @@ drivers::BatteryAdc g_battmon(pins::kBatterySense);
 #endif
 PowerMonitor g_power(g_battmon, config::kLowBatteryVolts);
 
+// Real ADS1220 load links for the TENSION role (see drivers/ads1220_load_adc.h).
+// Motion-role sensor drivers (high-g/IMU/baro) are not written yet, so those
+// real builds still report their sensors absent.
+#if !defined(ADIS_FAKE_SENSORS) && (ADIS_ROLE == ADIS_ROLE_TENSION)
+drivers::Ads1220LoadAdc g_load(pins::kLoadAdcCs, config::kLoadChannels,
+                               pins::kLoadAdcDrdy0, g_cal);
+#endif
+
 Sampler::Inputs makeInputs() {
   Sampler::Inputs in;
   in.clock = &g_clock;
@@ -98,8 +107,10 @@ Sampler::Inputs makeInputs() {
   if (config::kHasImu) in.imu = &g_fimu;
   if (config::kHasBaro) in.baro = &g_fbaro;
   if (config::kHasLoadAdc) in.load = &g_fload;
+#elif ADIS_ROLE == ADIS_ROLE_TENSION
+  in.load = &g_load;  // real ADS1220 load links
 #endif
-  return in;  // real sensor drivers are TBD -> null without the bench flag
+  return in;  // other real sensor drivers are TBD -> null without the bench flag
 }
 Sampler g_sampler(makeInputs());
 
@@ -292,7 +303,14 @@ bool renderLed(LedPattern p, std::uint32_t ms) {
 
 // Raw ADC count for a load channel (for `cal zero`). The ADS1220 driver is not
 // written yet, so no live raw count is available; 0 until it is (Rule 11/12).
-std::int32_t latestRawCount(std::uint8_t /*ch*/) { return 0; }
+std::int32_t latestRawCount(std::uint8_t ch) {
+#if !defined(ADIS_FAKE_SENSORS) && (ADIS_ROLE == ADIS_ROLE_TENSION)
+  return g_load.lastRaw(ch);
+#else
+  (void)ch;
+  return 0;  // no live load ADC in this build (fake sensors / motion roles)
+#endif
+}
 
 // --- console ---
 void printHelp(Stream& out) {
@@ -482,12 +500,15 @@ void setup() {
 
   g_radio.begin();  // stub: returns not-ready until the SX127x driver is written
 
+  const bool begin_ok = g_sampler.begin();
 #if defined(ADIS_FAKE_SENSORS)
-  g_sampler.begin();
-  g_ctrl.setSensorsHealthy(true);   // on-target fakes are always "present"
+  (void)begin_ok;
+  g_ctrl.setSensorsHealthy(true);      // on-target fakes are always "present"
+#elif ADIS_ROLE == ADIS_ROLE_TENSION
+  g_ctrl.setSensorsHealthy(begin_ok);  // ADS1220 load links verified in begin()
 #else
-  g_sampler.begin();
-  g_ctrl.setSensorsHealthy(false);  // no sensor drivers yet -> cannot arm (Rule 11)
+  (void)begin_ok;
+  g_ctrl.setSensorsHealthy(false);     // motion sensor drivers not written (Rule 11)
 #endif
 
   g_ctrl.setTimeLocked(g_time.locked());

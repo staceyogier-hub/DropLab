@@ -98,7 +98,7 @@ std::size_t CalibrationStore::serialise(char* out, std::size_t cap) const {
     off += static_cast<std::size_t>(n);
     return true;
   };
-  if (!append("# ADIS calibration\n")) return 0;
+  if (!append("%s", "# ADIS calibration\n")) return 0;  // literal via %s (-Wformat-security)
   if (!append("node_id %s\n", node_id_[0] ? node_id_ : "UNSET")) return 0;
   for (std::uint8_t c = 0; c < kChannels; ++c) {
     if (!append("zero %u %ld\n", static_cast<unsigned>(c),

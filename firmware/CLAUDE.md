@@ -98,10 +98,11 @@ third-party warnings never mask ours.
 All five production images **plus the two fake-sensor bench images** (`adr_struct_fake`,
 `adr_tension_fake`) build with **zero warnings** at `-Wall -Wextra` on project code
 (`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). The full test gate (`make test`) is
-**74/74 Unity host tests passing** across 11 suites (ring buffer, pre-trigger window, sample
+**78/78 Unity host tests passing** across 12 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, trigger engine incl. debounce, binary log format + CRC-32, node
 state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
-parser, LoRa packet codec + link) **plus the host round-trip integration test**
+parser, LoRa packet codec + link, ADS1220 command/register/decode helpers) **plus the host
+round-trip integration test**
 (`tools/test_roundtrip.py`: firmware-written file → `adr2csv.py` bit-exact for values and exact to
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
 gap reported) **plus the bench-report self-test** (`tools/adr_report.py --selftest`: a synthesised
@@ -119,7 +120,12 @@ text file keyed by node id — Rule 8) and **console parser** (`core/console_par
 **reconstructed LoRa control packet** (`core/control_packet.h`, 14 bytes — **UNVERIFIED**, Rule 10)
 and link logic (`core/radio_link.h`), and a wired `main.cpp` (node) + `syncmaster.cpp` (Sync Master).
 A new **write-latency diagnostic record** (type 4) lets the bench report histogram real SD write
-latency; `tools/adr_report.py` and `docs/bench-procedure.md` cover the acquisition soak.
+latency; `tools/adr_report.py` and `docs/bench-procedure.md` cover the acquisition soak. The
+**ADS1220 load-link driver** (`drivers/ads1220_load_adc`, with datasheet-derived helpers in
+host-tested `core/ads1220.h`) is now implemented from the TI SBAS501D register detail and wired into
+the TENSION node (counts → kN via the SD calibration store); its `begin()` reads the config
+registers back and compares, so a missing or mis-wired device makes the node refuse to arm rather
+than log zeros. Register values are **UNVERIFIED** until read back on hardware (Rule 11).
 
 Measured timebase worst-cases (simulated 30 ppm fast, 0.003 ppm/s drifting crystal): locked error
 **8.1 µs** (≪ 100 µs target); after PPS loss the reported error bound stays above the true error for
@@ -158,7 +164,7 @@ firmware/
     platform.h       # DMAMEM/FASTRUN placement macros (no-ops on host)
     core/            # framework-free headers (host-testable)
       ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h  sample_stats.h
-      timebase.h  triggers.h  node_state.h  watchdog.h  calibration.h
+      timebase.h  triggers.h  node_state.h  watchdog.h  calibration.h  ads1220.h
       console_parser.h  control_packet.h  radio_link.h  log_format.h  log_writer.h
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
     app/             # Teensy app headers: sampling/serial_console/power/node_watchdog
@@ -171,9 +177,9 @@ firmware/
                      #   radio_link/ log_format/ log_writer .cpp  (host + Teensy)
     app/             # sampling.cpp  interval_scheduler.cpp  serial_console.cpp  power.cpp  node_watchdog.cpp
     drivers/         # Teensy HAL drivers: sd_log_sink.cpp (real, SdFat), battery_adc.cpp,
-                     #   rfm95_radio.cpp (stub); sensor drivers TBD
+                     #   ads1220_load_adc.cpp (real, SPI), rfm95_radio.cpp (stub); other sensors TBD
   test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
-                     #   log_format/ node_state/ watchdog/ calibration/ console/ radio
+                     #   log_format/ node_state/ watchdog/ calibration/ console/ radio/ ads1220
   tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
                      #   make_capture.cpp (generator), test_roundtrip.py
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md
@@ -198,7 +204,9 @@ from the role flag.
   windows, re-arm-onto-fresh-file), the **watchdog stall detector** (`core/watchdog.h`, timing model
   for the HW watchdog), the **calibration store** (`core/calibration.h`, SD text format — Rule 8),
   the **console parser** (`core/console_parser.h`), the **LoRa control codec + link** (
-  `core/control_packet.h` + `core/radio_link.h`: CRC-16 frame, sequence de-dup, roll-call), and the
+  `core/control_packet.h` + `core/radio_link.h`: CRC-16 frame, sequence de-dup, roll-call), the
+  **ADS1220 helpers** (`core/ads1220.h`: command encoders, register values, 24-bit sign-extension and
+  the data-format maths), and the
   versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger, time-state
   and write-latency records) — plus the HAL interfaces + fakes (`MemoryLogSink`). The host tools are
   real: `adr2csv.py` (binary → DropLab CSV), `adr_report.py` (bench report), `make_capture.cpp`
@@ -211,15 +219,18 @@ from the role flag.
   is a real line-reader over the core parser; `app/power` reads the battery monitor; `app/teensy_clock`
   extends `micros()` to a 64-bit monotonic clock; `app/node_watchdog` programs the Teensy WDOG1
   registers (vendor map — **UNVERIFIED**, not run on hardware this session); `drivers/battery_adc`
-  reads the divider via `analogRead`. The timebase anchor is still an RTC placeholder until the GNSS
-  PPS / beacon drivers feed it.
+  reads the divider via `analogRead`; `drivers/ads1220_load_adc` configures and reads the ADS1220
+  load links over SPI (register config from the datasheet, read back and compared in `begin()` —
+  **UNVERIFIED** until confirmed on hardware). The timebase anchor is still an RTC placeholder until
+  the GNSS PPS / beacon drivers feed it.
 - **Stubs / absent (no invented behaviour, Rule 11):** `drivers/rfm95_radio` is an IRadio **stub**
   (begin() returns false, ops no-op) — the control-link logic is wired but inert until the SX127x
-  register init is written against the datasheet. Without `-D ADIS_FAKE_SENSORS` the sensor HAL
-  inputs are null, so the node reports its required sensors **absent and refuses to arm** (honest);
-  the fake-sensor bench images substitute `app/fake_target_sensors` (benign constants) to exercise
-  the timing/SD path. Sensor drivers (ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W, DS3231, ADS1220)
-  are not written — awaiting datasheets, one at a time.
+  register init is written against the datasheet. The **TENSION** role now drives real ADS1220 load
+  links, but without `-D ADIS_FAKE_SENSORS` the **motion** roles' sensor HAL inputs are still null, so
+  those nodes report their required sensors **absent and refuse to arm** (honest); the fake-sensor
+  bench images substitute `app/fake_target_sensors` (benign constants) to exercise the timing/SD
+  path. The remaining sensor drivers (ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W, DS3231) are not
+  written — awaiting datasheets, one at a time.
 
 ## UNVERIFIED items (carry forward until confirmed)
 - **LoRa control packet** (`core/control_packet.h`) is a **reconstruction** (magic `0xAD`, command,
@@ -235,6 +246,13 @@ from the role flag.
   WDOG1 from the framework `imxrt.h` register map but has **not been run on hardware** this session;
   its timing is host-modelled by `core/watchdog.h` only. **`drivers/battery_adc`** uses `analogRead`
   with a documented 2:1 divider, not a register-level ADC setup.
+- **ADS1220 load link** (`core/ads1220.h` + `drivers/ads1220_load_adc`): register values (Reg0 0x0E,
+  Reg1 0xD4, Reg2 0x40, Reg3 0x00) are from the supplied TI SBAS501D detail and host-pinned, but not
+  yet read back on a real device. Reads are taken on the sample tick (continuous-conversion mode),
+  **not** gated on each device's DRDY edge; per-channel DRDY for CS 16/17/20/21 and SPI-bus
+  arbitration against the main-loop radio are open (see open questions #3/#7) and must be resolved
+  before flight. `begin()`'s read-back-and-compare means a missing device fails arming, not silent
+  zeros.
 - **SD write-latency record** (type 4) and its `main.cpp` instrumentation are host-tested for
   format/CRC, but the latency *values* are only meaningful on real hardware (bench procedure).
 - `kNodeIndex` in `main.cpp` is a `0` placeholder: the real per-unit id/index mapping comes from the
@@ -249,12 +267,15 @@ from the role flag.
    Also confirm the **LoRa radio parameters** (frequency / power / duty cycle in `config.h`) against
    the Australian 915 MHz class licence (ACMA LIPD), and the **node-id → roll-call index** mapping
    (`kNodeIndex`, open question #9).
-3. **ADS1220 multi-channel** — DRDY handling for CS 16/17/20/21; how 5 load links are serviced at
-   2000 SPS each on one SPI bus.
+3. **ADS1220 multi-channel** — the register config + read/decode are implemented (`core/ads1220.h`,
+   `drivers/ads1220_load_adc`), but still open: DRDY pins for CS 16/17/20/21; servicing 5 devices at
+   2000 SPS on one SPI bus; whether to gate reads on DRDY vs the sample tick (currently the tick,
+   continuous mode); and SPI-bus arbitration between the sample-tick reads and the main-loop radio.
 4. **GNSS velocity convention** — NEO-M9N UBX `velD` sign vs "vz negative for descent".
 5. **Attitude** — confirm roll/pitch/yaw are derived on the host converter, not fused on the node.
 6. **Sensor libraries** — which libraries for ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W (each to
-   be pinned, not guessed). `SdFat@2.3.1` is chosen for SD.
+   be pinned, not guessed). `SdFat@2.3.1` is chosen for SD; the ADS1220 is driven register-level (no
+   library) from the supplied datasheet detail.
 7. **LoRa direction** — does an ADR ever transmit (ping/ack), or only receive arm/trigger/sync?
 8. **Pre/post-trigger windows** — confirm `PRETRIGGER_S` (currently 2.0 s history) and the
    post-trigger duration. The ISR→main ring is now sized separately for write-latency only
