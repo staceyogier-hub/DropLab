@@ -212,6 +212,54 @@ def walk_records(area, header):
     return samples, triggers, timestates, latencies, truncated
 
 
+def measured_rate(samples):
+    """Measured row rate (Hz) from the true per-sample timestamps, or None.
+
+    On a force node the row cadence is the ADS1220's own converter rate (nominal
+    2000 SPS +/- oscillator tolerance), not the header's nominal rate, so the real
+    rate is (n-1) / (t_last - t_first) over the logged timestamps.
+    """
+    if len(samples) < 2:
+        return None
+    span_us = samples[-1][0] - samples[0][0]
+    if span_us <= 0:
+        return None
+    return (len(samples) - 1) * 1_000_000.0 / span_us
+
+
+def resample(header, samples, rate_hz):
+    """Re-grid every channel onto a uniform grid at rate_hz by linear interpolation.
+
+    Returns a list of (t_us, chans) spanning the same [t_first, t_last] as the
+    input, so the output is gap-free by construction and the downstream filters
+    (which assume uniform sampling) can run on it. Endpoints are preserved.
+    """
+    cc = header["channel_count"]
+    if len(samples) < 2 or rate_hz <= 0:
+        return [(s[0], s[3]) for s in samples]
+    ts = [s[0] for s in samples]
+    t0, t1 = ts[0], ts[-1]
+    step_us = 1_000_000.0 / rate_hz
+    m = int(round((t1 - t0) / step_us))
+    n = len(ts)
+    out = []
+    j = 0
+    for k in range(m + 1):
+        tk = t0 + k * step_us
+        while j < n - 2 and ts[j + 1] < tk:
+            j += 1
+        ta, tb = ts[j], ts[j + 1]
+        frac = 0.0 if tb == ta else (tk - ta) / (tb - ta)
+        if frac < 0.0:
+            frac = 0.0
+        elif frac > 1.0:
+            frac = 1.0
+        ca, cb = samples[j][3], samples[j + 1][3]
+        chans = tuple(ca[c] + (cb[c] - ca[c]) * frac for c in range(cc))
+        out.append((int(round(tk)), chans))
+    return out
+
+
 def find_gaps(samples, row_rate_hz):
     """Return a list of (index, prev_t_us, t_us, missed) timestamp gaps."""
     gaps = []
@@ -253,7 +301,7 @@ def rows_for(header, samples):
             yield row
 
 
-def convert(path, out, allow_gaps):
+def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
     with open(path, "rb") as fh:
         buf = fh.read()
 
@@ -282,10 +330,21 @@ def convert(path, out, allow_gaps):
                              (footer["record_area_crc32"], crc32(area)))
             return 1  # always fatal, regardless of --allow-gaps
 
+    # Measured (true) row rate from the logged timestamps, and optional resample
+    # onto a uniform grid for the downstream filters (open question #3).
+    mrate = measured_rate(samples)
+    resampled_rate = None
+    if resample_uniform and len(samples) >= 2:
+        resampled_rate = target_rate if target_rate else mrate
+        grid = resample(header, samples, resampled_rate)
+        emit_samples = [(t, 0, 0, ch) for (t, ch) in grid]
+    else:
+        emit_samples = samples
+
     # Write the CSV.
     writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
     writer.writeheader()
-    for row in rows_for(header, samples):
+    for row in rows_for(header, emit_samples):
         writer.writerow(row)
 
     # --- quality report (to stderr) ---
@@ -297,6 +356,12 @@ def convert(path, out, allow_gaps):
         (len(samples), len(triggers), len(timestates), len(latencies),
          header["role"], header["row_rate_hz"], header["channel_count"], state,
          header["est_time_error_us"], header["node_id"]))
+    if mrate is not None:
+        sys.stderr.write("  measured row rate: %.3f Hz (header nominal %d Hz)\n" %
+                         (mrate, header["row_rate_hz"]))
+    if resampled_rate is not None:
+        sys.stderr.write("  resampled to a uniform %.3f Hz grid (%d row(s), "
+                         "gap-free)\n" % (resampled_rate, len(emit_samples)))
     if latencies:
         worst = max(l[1] for l in latencies)
         sys.stderr.write("  SD write latency: worst %d us over %d record(s) "
@@ -350,14 +415,24 @@ def main(argv=None):
     ap.add_argument("--allow-gaps", action="store_true",
                     help="downgrade overruns and timestamp gaps from fatal to "
                          "warnings (CRC and header errors stay fatal)")
+    ap.add_argument("--resample", action="store_true",
+                    help="re-grid every channel onto a uniform grid (at the "
+                         "measured rate unless --rate is given) by linear "
+                         "interpolation, so the gap-free output suits filters "
+                         "that assume uniform sampling")
+    ap.add_argument("--rate", type=float, default=None,
+                    help="target uniform rate in Hz for --resample (default: the "
+                         "measured rate)")
     args = ap.parse_args(argv)
 
     try:
         if args.output:
             with open(args.output, "w", newline="") as out:
-                return convert(args.input, out, args.allow_gaps)
+                return convert(args.input, out, args.allow_gaps, args.resample,
+                               args.rate)
         else:
-            return convert(args.input, sys.stdout, args.allow_gaps)
+            return convert(args.input, sys.stdout, args.allow_gaps, args.resample,
+                           args.rate)
     except FormatError as e:
         sys.stderr.write("FATAL: %s\n" % e)
         return 1

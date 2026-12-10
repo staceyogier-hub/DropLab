@@ -42,6 +42,13 @@ class SdLogSink : public hal::ILogSink {
   // terminated. Returns bytes read (0 if absent / empty / no card).
   std::size_t readFile(const char* path, char* buf, std::size_t cap);
 
+  // Append one line (a trailing '\n' is added) to a text file, creating it if
+  // needed and sync-ing after each line. Backs the Sync Master event log (every
+  // command / reply / state change written with a UTC time — trial evidence).
+  // Opens its own handle so it does not disturb a capture file. Returns false if
+  // there is no card or the write failed.
+  bool appendLine(const char* path, const char* line);
+
  private:
   bool mounted_ = false;
 };

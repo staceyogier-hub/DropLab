@@ -41,13 +41,19 @@ struct MotionSample {
   std::uint8_t _pad = 0;      // explicit padding to a predictable size
 };
 
+// Extra TensionSample.flags bit, above the per-channel valid bits (0 ..
+// kMaxLoadChannels-1): set when a channel was out of step with the shared sample
+// clock at capture (open question #3). It does not change the record size, so the
+// on-SD format is unchanged; the converter surfaces flagged rows.
+constexpr std::uint8_t kTensionSyncFault = 1u << 7;
+
 // One synchronised load sample from a TENSION node (ADS1220, up to 5 channels).
 struct TensionSample {
   double t_s = 0.0;                             // UTC seconds, common timebase
   float kN[kMaxLoadChannels] = {0, 0, 0, 0, 0}; // per-channel tension (kN)
   std::uint16_t seq = 0;                        // per-node sequence (wraps)
   std::uint8_t channel_count = 0;               // active channels in kN[]
-  std::uint8_t flags = 0;                       // bit i set => kN[i] valid
+  std::uint8_t flags = 0;                       // bits 0..n-1 valid; bit 7 sync fault
 };
 
 // Low-rate GNSS record (logged as its own record type, not on the fast path).

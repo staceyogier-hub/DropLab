@@ -2,19 +2,21 @@
 //
 // Link-layer logic for the 915 MHz LoRa CONTROL link, both ends, independent of
 // the radio hardware so it is host-unit-tested against a simulated lossy /
-// corrupting channel (Rule 9). The RFM95W driver (drivers/) only has to hand
-// raw frames to/from these classes.
+// corrupting channel (Rule 9). The RFM95W driver only hands raw frames to/from
+// these classes.
 //
-//   NodeLink   (ADR node): accepts a frame only if it has the right magic, a
-//              valid CRC-16 AND a NEW sequence number (strictly increasing, with
-//              16-bit wrap), so a corrupted frame or a duplicate/replayed
-//              sequence is ignored (never arms or triggers). Builds ping replies
-//              carrying this node's status.
-//   MasterLink (Sync Master): one monotonic sequence counter for every frame it
-//              originates (each 1 Hz beacon, each arm/trigger/ping gets a fresh
-//              sequence; a RETRANSMIT of the same command reuses its bytes, so
-//              the node sees a duplicate sequence and ignores the copy). Keeps a
-//              roll-call of the expected nodes, updated from ping replies.
+//   NodeLink   (ADR node): accepts a command frame only if it has the right
+//              magic, a valid CRC-16 AND a NEW sequence (strictly increasing,
+//              16-bit wrap), so a corrupted, duplicate or replayed frame is
+//              ignored — this is what makes the master's 3x repeat safe (the
+//              node acts on the first copy and ignores the other two). Builds the
+//              0xAE reply carrying this node's identity + housekeeping.
+//   MasterLink (Sync Master): one monotonic sequence counter; a command is built
+//              once with a fixed seq and transmitted 3x (same bytes) so one lost
+//              packet does not matter. Transmission is gated: nothing is built
+//              while transmit is inhibited, and SYNC/ARM/TRIGGER are refused
+//              until UTC is valid (Rule: no beacon / no arm without time). Keeps
+//              a roll-call of the expected nodes, matched by node-id.
 
 #pragma once
 
@@ -26,18 +28,23 @@
 
 namespace adis {
 
+// --- roll-call slot assignment (shared by both ends) ---
+// Index of `id` in config::kExpectedNodeIds, or -1 if it is not an expected
+// node. The reply time slot is derived from this index so the expected nodes
+// never collide.
+int expectedNodeIndex(const char* id);
+std::uint32_t replySlotOffsetMs(int expected_index);
+
 class NodeLink {
  public:
-  // Process a received frame. Returns true and fills `pkt` only if the frame is
-  // well-formed (magic + CRC-16) AND its sequence is newer than the last
-  // accepted one. Bad-CRC, wrong-magic and duplicate/stale-sequence frames
-  // return false and change nothing.
+  // Process a received COMMAND frame (0xAD). Returns true and fills `pkt` only if
+  // it is well-formed (magic + CRC-16) AND its sequence is newer than the last
+  // accepted one. Bad-CRC, wrong-magic and duplicate/stale frames return false.
   bool onFrame(const std::uint8_t* buf, std::size_t len, control::Packet& pkt);
 
-  // Build a ping reply that echoes the ping's sequence and carries `st`.
-  std::size_t buildPingReply(std::uint16_t ping_seq,
-                             const control::NodeStatus& st, std::uint8_t* out,
-                             std::size_t out_cap) const;
+  // Build this node's 0xAE reply (identity + housekeeping).
+  std::size_t buildReply(const control::NodeReply& r, std::uint8_t* out,
+                         std::size_t out_cap) const;
 
   bool haveSeen() const { return have_last_; }
   std::uint16_t lastSequence() const { return last_seq_; }
@@ -59,35 +66,71 @@ class MasterLink {
       : expected_(expected > kMaxNodes ? kMaxNodes : expected) {}
 
   // Allocate a fresh sequence for a NEW command (first command is sequence 1).
+  // A command sent 3x reuses ONE allocated sequence (build once, send the bytes
+  // three times) so the node's dedup drops the repeats.
   std::uint16_t nextSequence() { return ++seq_; }
   std::uint16_t lastSequence() const { return seq_; }
 
-  std::size_t buildArm(std::uint8_t* out, std::size_t cap);
-  std::size_t buildTrigger(std::uint64_t epoch, std::uint8_t* out,
-                           std::size_t cap);
-  std::size_t buildSync(std::uint64_t utc_second, std::uint8_t* out,
-                        std::size_t cap);
-  std::size_t buildPing(std::uint8_t* out, std::size_t cap);
+  // Safety gates. While transmit is inhibited every build returns 0 (nothing
+  // leaves the radio). While UTC is not valid, SYNC/ARM/TRIGGER return 0 (no
+  // beacon, no arm without time); PING and DISARM are always allowed.
+  void setTransmitInhibit(bool on) { tx_inhibit_ = on; }
+  bool transmitInhibited() const { return tx_inhibit_; }
+  void setTimeValid(bool valid) { time_valid_ = valid; }
+  bool timeValid() const { return time_valid_; }
 
-  // Update the roll-call from a received PingReply frame. Returns true if it was
-  // a valid reply for an expected node.
-  bool onReply(const std::uint8_t* in, std::size_t len);
+  // Each stamps `epoch` (master UTC seconds at transmit). Return bytes written,
+  // or 0 if gated off / the buffer is too small.
+  std::size_t buildArm(std::uint16_t seq, double epoch, std::uint8_t* out,
+                       std::size_t cap);
+  std::size_t buildTrigger(std::uint16_t seq, double epoch, std::uint8_t* out,
+                           std::size_t cap);
+  std::size_t buildSync(std::uint16_t seq, double epoch, std::uint8_t* out,
+                        std::size_t cap);
+  std::size_t buildPing(std::uint16_t seq, double epoch, std::uint8_t* out,
+                        std::size_t cap);
+  std::size_t buildDisarm(std::uint16_t seq, double epoch, std::uint8_t* out,
+                          std::size_t cap);
+
+  // Update the roll-call from a received 0xAE reply. Returns true if it matched
+  // an expected node (by node-id). `now_ms` is recorded as last-heard.
+  bool onReply(const std::uint8_t* in, std::size_t len, std::uint32_t now_ms = 0);
 
   struct Slot {
     bool seen = false;
+    char node_id[control::kNodeIdLen + 1] = {0};
     std::uint8_t state = 0;
     std::uint8_t battery_dV = 0;
-    std::uint8_t time_q = 0;
+    std::uint8_t time_source = 0;
+    std::uint32_t time_err_us = 0;
+    std::uint32_t overrun_count = 0;
+    std::uint32_t last_heard_ms = 0;
   };
 
   std::uint8_t expected() const { return expected_; }
+  // Set how many of config::kExpectedNodeIds must answer (the `expect` console
+  // command). Clamped to [0, kExpectedNodeCount]; roll-call matching and
+  // seenCount()/allExpectedSeen() all honour the new count immediately.
+  void setExpected(std::uint8_t n) {
+    const std::uint8_t cap = config::kExpectedNodeCount < kMaxNodes
+                                 ? config::kExpectedNodeCount
+                                 : kMaxNodes;
+    expected_ = n > cap ? cap : n;
+  }
+  const char* expectedId(std::uint8_t i) const;   // from config::kExpectedNodeIds
   const Slot& slot(std::uint8_t i) const;
   std::uint8_t seenCount() const;
+  bool allExpectedSeen() const { return seenCount() == expected_; }
   void resetRollCall();
 
  private:
+  std::size_t build(control::Command cmd, std::uint16_t seq, double epoch,
+                    std::uint8_t* out, std::size_t cap);
+
   std::uint16_t seq_ = 0;
   std::uint8_t expected_;
+  bool tx_inhibit_ = false;
+  bool time_valid_ = false;
   Slot slots_[kMaxNodes];
 };
 

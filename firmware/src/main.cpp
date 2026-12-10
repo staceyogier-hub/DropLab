@@ -31,6 +31,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/bus_guard.h"
+#include "app/drdy_scheduler.h"
 #include "app/interval_scheduler.h"
 #include "app/node_watchdog.h"
 #include "app/power.h"
@@ -39,6 +41,7 @@
 #include "app/teensy_clock.h"
 #include "board_pins.h"
 #include "core/calibration.h"
+#include "core/channel_sync.h"
 #include "core/console_parser.h"
 #include "core/control_packet.h"
 #include "core/log_format.h"
@@ -73,7 +76,15 @@ TeensyClock g_clock;
 Timebase g_time;  // disciplined UTC timebase (Rule 6); defaults from config.h
 drivers::SdLogSink g_sink;
 LogWriter g_writer(g_sink);
+// Force nodes (CANOPY/EXTRACT/TENSION) clock each sample off the ADS1220 DRDY edge
+// (open question #3, resolved); STRUCT keeps the IntervalTimer. The fake-sensor
+// bench images have no real DRDY, so they stay on the IntervalTimer too.
+#if ((ADIS_ROLE == ADIS_ROLE_CANOPY) || (ADIS_ROLE == ADIS_ROLE_EXTRACT) || \
+     (ADIS_ROLE == ADIS_ROLE_TENSION)) && !defined(ADIS_FAKE_SENSORS)
+DrdyScheduler g_scheduler(g_clock, pins::kLoadAdcDrdy0);
+#else
 IntervalTimerScheduler g_scheduler(g_clock);
+#endif
 NodeController g_ctrl;
 CalibrationStore g_cal;
 drivers::Rfm95Radio g_radio;  // stub until the SX127x driver is written
@@ -96,6 +107,11 @@ PowerMonitor g_power(g_battmon, config::kLowBatteryVolts);
 #if !defined(ADIS_FAKE_SENSORS) && (ADIS_ROLE == ADIS_ROLE_TENSION)
 drivers::Ads1220LoadAdc g_load(pins::kLoadAdcCs, config::kLoadChannels,
                                pins::kLoadAdcDrdy0, g_cal);
+// Data-ready cross-check for the shared-clock 5-channel node (open question #3):
+// once a second confirm every device is ready when channel 0 is; a channel out of
+// step raises a fault and the node refuses to arm (the drop is never hidden).
+ChannelSyncMonitor g_sync(config::kLoadChannels);
+std::uint32_t g_last_sync_ms = 0;
 #endif
 
 Sampler::Inputs makeInputs() {
@@ -243,6 +259,24 @@ void logTimeStateChanges() {
 }
 
 // --- radio control link (inert until the RFM95W driver is written) ---
+
+// Deferred PING reply: the node answers in a time slot derived from its
+// roll-call index (core/radio_link.h) so up to kExpectedNodeCount nodes never
+// collide on one PING. The reply is stashed here and transmitted once millis()
+// reaches the slot, so the (hardware-timed) sample path is never blocked waiting
+// for the slot (Rule 3).
+bool g_reply_pending = false;
+std::uint32_t g_reply_at_ms = 0;
+std::size_t g_reply_len = 0;
+std::uint8_t g_reply_buf[control::kReplyWireSize];
+
+// This node's roll-call identity. Until the SD calibration file defines the
+// per-unit id (Rule 8, open question #9), fall back to the expected id for
+// kNodeIndex — an UNVERIFIED placeholder.
+const char* nodeRollCallId() {
+  return g_cal.hasNodeId() ? g_cal.nodeId() : config::kExpectedNodeIds[kNodeIndex];
+}
+
 void handleRadio(const control::Packet& p) {
   switch (p.command) {
     case control::Command::Arm:
@@ -251,27 +285,38 @@ void handleRadio(const control::Packet& p) {
     case control::Command::Trigger:
       applyOutcome(g_ctrl.onRadioTrigger(g_time.toUtc(g_clock.ticks())));
       break;
+    case control::Command::Disarm:
+      applyOutcome(g_ctrl.disarm());
+      break;
     case control::Command::Sync:
-      // Discipline the timebase to the Sync Master beacon (Rule 6).
-      g_time.onBeacon(g_clock.ticks(), static_cast<double>(p.epoch));
+      // Discipline the timebase to the Sync Master beacon (Rule 6): p.epoch is
+      // the master's UTC seconds at transmit; onBeacon() adds the fixed airtime
+      // latency (config::kBeaconRadioLatencyS) internally.
+      g_time.onBeacon(g_clock.ticks(), p.epoch);
       break;
     case control::Command::Ping: {
-      control::NodeStatus st;
-      st.node = kNodeIndex;
-      st.state = static_cast<std::uint8_t>(g_ctrl.state());
+      // Build this node's 0xAE reply (identity + housekeeping — telemetry, not
+      // sensor data, Rule 1) and queue it for our ID-derived slot.
+      control::NodeReply r;
+      std::snprintf(r.node_id, sizeof r.node_id, "%s", nodeRollCallId());
+      r.state = static_cast<std::uint8_t>(g_ctrl.state());
       long dv = std::lround(g_power.volts() * 10.0f);
       if (dv < 0) dv = 0;
       if (dv > 255) dv = 255;
-      st.battery_dV = static_cast<std::uint8_t>(dv);
-      st.time_q = static_cast<std::uint8_t>(g_time.source());
-      std::uint8_t reply[control::kWireSize];
-      const std::size_t n =
-          g_link.buildPingReply(p.sequence, st, reply, sizeof reply);
-      g_radio.send(reply, n);
+      r.battery_dV = static_cast<std::uint8_t>(dv);
+      r.time_source = static_cast<std::uint8_t>(g_time.source());
+      long eus = std::lround(g_time.estErrorS() * 1.0e6);
+      if (eus < 0) eus = 0;
+      r.time_err_us = static_cast<std::uint32_t>(eus);
+      r.overrun_count = static_cast<std::uint32_t>(g_sampler.overruns());
+      g_reply_len = g_link.buildReply(r, g_reply_buf, sizeof g_reply_buf);
+      const int idx = expectedNodeIndex(r.node_id);
+      g_reply_at_ms = millis() + replySlotOffsetMs(idx < 0 ? 0 : idx);
+      g_reply_pending = (g_reply_len > 0);
       break;
     }
     default:
-      break;  // PingReply is master-bound; ignored at a node
+      break;  // a node never acts on a node reply (0xAE)
   }
 }
 
@@ -283,6 +328,15 @@ void serviceRadio() {
     control::Packet pkt;
     if (g_link.onFrame(buf, len, pkt)) handleRadio(pkt);
   }
+}
+
+// Transmit a queued PING reply once its slot has arrived (non-blocking; the
+// subtraction is wrap-safe for the 32-bit millis() counter).
+void serviceReplyQueue() {
+  if (!g_reply_pending) return;
+  if (static_cast<std::int32_t>(millis() - g_reply_at_ms) < 0) return;
+  g_radio.send(g_reply_buf, g_reply_len);
+  g_reply_pending = false;
 }
 
 // --- status LED patterns (documented in docs/led-patterns.md) ---
@@ -522,6 +576,10 @@ void setup() {
   watchdogBegin(config::kWatchdogTimeoutMs);
 
   g_scheduler.start(config::kSampleRateHz, &g_sampler);  // hardware-timed (Rule 2)
+  // Sensor configuration above happened from the main loop with the sampling
+  // interrupt not yet running; from here the sampling ISR owns SPI (open question
+  // #7). Main-loop SPI sites must guard with ADIS_ASSERT_MAIN_LOOP_SPI().
+  adis::samplingOwnsSpi() = true;
   g_last_flush_ms = millis();
 }
 
@@ -540,7 +598,21 @@ void loop() {
   logTimeStateChanges();
   g_ctrl.setTimeLocked(g_time.locked());
 
-  serviceRadio();  // control link (inert until the RFM95W driver lands)
+  serviceRadio();       // control link (inert until the RFM95W driver lands)
+  serviceReplyQueue();  // send a queued PING reply when its slot arrives
+
+#if !defined(ADIS_FAKE_SENSORS) && (ADIS_ROLE == ADIS_ROLE_TENSION)
+  // Once-a-second ADS1220 data-ready cross-check (open question #3): a channel
+  // out of step raises a fault and the node refuses to arm until it re-syncs.
+  if (millis() - g_last_sync_ms >= 1000u) {
+    g_last_sync_ms = millis();
+    g_sync.check(g_load.dataReadyMask());
+    if (g_sync.fault() && !g_ctrl.capturing()) {
+      g_ctrl.setSensorsHealthy(false);
+      Serial.println(F("FAULT: ADS1220 channel out of step (refusing to arm)"));
+    }
+  }
+#endif
 
   switch (g_ctrl.state()) {
     case NodeState::Idle:

@@ -1,10 +1,9 @@
-// Host unit tests for the LoRa control link (core/control_packet.h,
-// core/radio_link.h) over a simulated lossy / corrupting channel, plus the
-// two-nodes-agree-on-beacon-time property (core/timebase.h beacon discipline).
-//
-// The packet layout is RECONSTRUCTED and UNVERIFIED (see core/control_packet.h);
-// both ends here use the same definition, so these tests validate the LINK
-// behaviour, not interop with the (missing) original SyncMaster.ino.
+// Host unit tests for the LoRa control link over a simulated lossy / corrupting
+// channel. The 14-byte command packet matches the restored SyncMaster.ino
+// byte-for-byte (core/control_packet.h); the 0xAE node reply and the roll-call /
+// slot / safety-gating logic (core/radio_link.h) are exercised here, plus the
+// airtime figure (core/lora_airtime.h) and the two-nodes-agree-on-beacon-time
+// property (core/timebase.h beacon discipline).
 #include <unity.h>
 
 #include <cmath>
@@ -14,6 +13,7 @@
 
 #include "config.h"
 #include "core/control_packet.h"
+#include "core/lora_airtime.h"
 #include "core/radio_link.h"
 #include "core/timebase.h"
 
@@ -30,11 +30,23 @@ struct Lcg {
     s = s * 1664525u + 1013904223u;
     return s;
   }
-  // Returns true with probability pct/100.
   bool chance(int pct) { return static_cast<int>(next() % 100u) < pct; }
 };
 
-// --- packet codec -----------------------------------------------------------
+static control::NodeReply makeReply(const char* id, std::uint8_t state,
+                                    std::uint8_t dV, std::uint8_t tsrc,
+                                    std::uint32_t err, std::uint32_t ovr) {
+  control::NodeReply r;
+  std::snprintf(r.node_id, sizeof r.node_id, "%s", id);
+  r.state = state;
+  r.battery_dV = dV;
+  r.time_source = tsrc;
+  r.time_err_us = err;
+  r.overrun_count = ovr;
+  return r;
+}
+
+// --- command packet codec (byte-for-byte vs the reference) ------------------
 
 void test_crc16_ccitt_false_vector() {
   const char* s = "123456789";
@@ -42,167 +54,314 @@ void test_crc16_ccitt_false_vector() {
       0x29B1, control::crc16(reinterpret_cast<const std::uint8_t*>(s), 9));
 }
 
-void test_encode_decode_roundtrip() {
-  control::Packet p;
-  p.command = control::Command::Sync;
-  p.sequence = 0x1234;
-  p.epoch = 1700000000ULL;
+// Encode on the master, decode on the node — the two ends interoperate, and the
+// wire bytes are exactly the reference layout (magic, ASCII command, LE fields).
+void test_encode_master_decode_node() {
+  MasterLink m;
+  m.setTimeValid(true);
   std::uint8_t buf[control::kWireSize];
-  TEST_ASSERT_EQUAL_UINT(control::kWireSize, control::encode(p, buf, sizeof buf));
+  const std::uint16_t seq = m.nextSequence();
+  const double epoch = 1700000000.5;  // a non-integer UTC second (double!)
+  const std::size_t n = m.buildSync(seq, epoch, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize, n);
+
+  // Byte-for-byte: magic 0xAD, command 'S', seq LE, crc LE over [0,12).
   TEST_ASSERT_EQUAL_HEX8(0xAD, buf[0]);
+  TEST_ASSERT_EQUAL_HEX8('S', buf[1]);
+  TEST_ASSERT_EQUAL_UINT8(seq & 0xFF, buf[2]);
+  TEST_ASSERT_EQUAL_UINT8((seq >> 8) & 0xFF, buf[3]);
+  const std::uint16_t crc = static_cast<std::uint16_t>(buf[12] | (buf[13] << 8));
+  TEST_ASSERT_EQUAL_HEX16(control::crc16(buf, 12), crc);
 
   control::Packet q;
-  TEST_ASSERT_TRUE(control::decode(buf, sizeof buf, q));
+  TEST_ASSERT_TRUE(control::decode(buf, n, q));
   TEST_ASSERT_EQUAL(static_cast<int>(control::Command::Sync),
                     static_cast<int>(q.command));
-  TEST_ASSERT_EQUAL_UINT16(0x1234, q.sequence);
-  TEST_ASSERT_EQUAL_UINT64(1700000000ULL, q.epoch);
+  TEST_ASSERT_EQUAL_UINT16(seq, q.sequence);
+  TEST_ASSERT_EQUAL_DOUBLE(epoch, q.epoch);  // double survives exactly
+}
+
+void test_disarm_command_decodes() {
+  MasterLink m;
+  std::uint8_t buf[control::kWireSize];
+  const std::size_t n = m.buildDisarm(m.nextSequence(), 1.0, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize, n);
+  TEST_ASSERT_EQUAL_HEX8('D', buf[1]);
+  control::Packet q;
+  TEST_ASSERT_TRUE(control::decode(buf, n, q));
+  TEST_ASSERT_EQUAL(static_cast<int>(control::Command::Disarm),
+                    static_cast<int>(q.command));
 }
 
 void test_bad_magic_and_crc_rejected() {
-  control::Packet p;
-  p.command = control::Command::Arm;
-  p.sequence = 7;
+  MasterLink m;
+  m.setTimeValid(true);
   std::uint8_t buf[control::kWireSize];
-  control::encode(p, buf, sizeof buf);
+  const std::size_t n = m.buildArm(m.nextSequence(), 0.0, buf, sizeof buf);
   control::Packet q;
 
   std::uint8_t bad_magic[control::kWireSize];
-  std::memcpy(bad_magic, buf, sizeof buf);
+  std::memcpy(bad_magic, buf, n);
   bad_magic[0] = 0x00;
-  TEST_ASSERT_FALSE(control::decode(bad_magic, sizeof buf, q));
+  TEST_ASSERT_FALSE(control::decode(bad_magic, n, q));
 
   std::uint8_t bad_crc[control::kWireSize];
-  std::memcpy(bad_crc, buf, sizeof buf);
+  std::memcpy(bad_crc, buf, n);
   bad_crc[5] ^= 0xFF;  // corrupt a body byte -> CRC mismatch
-  TEST_ASSERT_FALSE(control::decode(bad_crc, sizeof buf, q));
+  TEST_ASSERT_FALSE(control::decode(bad_crc, n, q));
+
+  std::uint8_t bad_cmd[control::kWireSize];
+  std::memcpy(bad_cmd, buf, n);
+  bad_cmd[1] = 'Z';            // unknown command
+  bad_cmd[12] = 0; bad_cmd[13] = 0;
+  const std::uint16_t c = control::crc16(bad_cmd, 12);  // fix CRC so only cmd is bad
+  bad_cmd[12] = c & 0xFF; bad_cmd[13] = (c >> 8) & 0xFF;
+  TEST_ASSERT_FALSE(control::decode(bad_cmd, n, q));
 }
 
-void test_status_pack_roundtrip() {
-  control::NodeStatus s;
-  s.node = 7;
-  s.state = 3;
-  s.battery_dV = 41;  // 4.1 V
-  s.time_q = 2;
-  const control::NodeStatus r = control::unpackStatus(control::packStatus(s));
-  TEST_ASSERT_EQUAL_UINT8(7, r.node);
-  TEST_ASSERT_EQUAL_UINT8(3, r.state);
-  TEST_ASSERT_EQUAL_UINT8(41, r.battery_dV);
-  TEST_ASSERT_EQUAL_UINT8(2, r.time_q);
+// --- node reply packet (0xAE) -----------------------------------------------
+
+void test_reply_roundtrip_node_to_master() {
+  NodeLink node;
+  const control::NodeReply r =
+      makeReply("ADR-03", /*state=*/2, /*dV=*/39, /*tsrc=*/3,
+                /*err=*/1234, /*ovr=*/7);
+  std::uint8_t buf[control::kReplyWireSize];
+  const std::size_t n = node.buildReply(r, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_UINT(control::kReplyWireSize, n);
+  TEST_ASSERT_EQUAL_HEX8(0xAE, buf[0]);
+
+  control::NodeReply got;
+  TEST_ASSERT_TRUE(control::decodeReply(buf, n, got));
+  TEST_ASSERT_EQUAL_STRING("ADR-03", got.node_id);
+  TEST_ASSERT_EQUAL_UINT8(2, got.state);
+  TEST_ASSERT_EQUAL_UINT8(39, got.battery_dV);
+  TEST_ASSERT_EQUAL_UINT8(3, got.time_source);
+  TEST_ASSERT_EQUAL_UINT32(1234, got.time_err_us);
+  TEST_ASSERT_EQUAL_UINT32(7, got.overrun_count);
+
+  // A corrupted reply byte is rejected.
+  buf[10] ^= 0xFF;
+  TEST_ASSERT_FALSE(control::decodeReply(buf, n, got));
 }
 
-// --- link dedup / corruption ------------------------------------------------
+// A command packet must not decode as a reply and vice-versa (magics differ).
+void test_command_and_reply_do_not_cross_decode() {
+  MasterLink m;
+  m.setTimeValid(true);
+  std::uint8_t cmd[control::kWireSize];
+  const std::size_t cn = m.buildPing(m.nextSequence(), 0.0, cmd, sizeof cmd);
+  control::NodeReply r;
+  TEST_ASSERT_FALSE(control::decodeReply(cmd, cn, r));  // 0xAD != 0xAE
+
+  const control::NodeReply rr = makeReply("ADR-01", 0, 40, 0, 0, 0);
+  std::uint8_t rep[control::kReplyWireSize];
+  NodeLink node;
+  const std::size_t rn = node.buildReply(rr, rep, sizeof rep);
+  control::Packet p;
+  TEST_ASSERT_FALSE(control::decode(rep, rn, p));  // 0xAE != 0xAD
+}
+
+// --- link dedup / corruption (the 3x-repeat safety) -------------------------
 
 void test_nodelink_accepts_new_rejects_repeated_sequence() {
   MasterLink m;
+  m.setTimeValid(true);
   std::uint8_t arm[control::kWireSize];
-  const std::size_t n = m.buildArm(arm, sizeof arm);
+  const std::size_t n = m.buildArm(m.nextSequence(), 0.0, arm, sizeof arm);
 
   NodeLink node;
   control::Packet pkt;
-  TEST_ASSERT_TRUE(node.onFrame(arm, n, pkt));  // first copy accepted
+  TEST_ASSERT_TRUE(node.onFrame(arm, n, pkt));   // first copy accepted
   TEST_ASSERT_EQUAL(static_cast<int>(control::Command::Arm),
                     static_cast<int>(pkt.command));
-  // Same bytes again (a retransmit / duplicate) -> ignored.
-  TEST_ASSERT_FALSE(node.onFrame(arm, n, pkt));
+  TEST_ASSERT_FALSE(node.onFrame(arm, n, pkt));  // repeat (same seq) ignored
+  TEST_ASSERT_FALSE(node.onFrame(arm, n, pkt));  // and again
 }
 
 void test_nodelink_rejects_stale_sequence() {
   MasterLink m;
-  std::uint8_t sync1[control::kWireSize], sync2[control::kWireSize];
-  m.buildSync(100, sync1, sizeof sync1);  // seq 1
-  m.buildSync(101, sync2, sizeof sync2);  // seq 2
-
+  m.setTimeValid(true);
+  std::uint8_t s1[control::kWireSize], s2[control::kWireSize];
+  m.buildSync(100, 1.0, s1, sizeof s1);
+  m.buildSync(101, 2.0, s2, sizeof s2);
   NodeLink node;
   control::Packet pkt;
-  TEST_ASSERT_TRUE(node.onFrame(sync2, sizeof sync2, pkt));   // seq 2 first
-  TEST_ASSERT_FALSE(node.onFrame(sync1, sizeof sync1, pkt));  // seq 1 is stale
+  TEST_ASSERT_TRUE(node.onFrame(s2, sizeof s2, pkt));   // seq 101 first
+  TEST_ASSERT_FALSE(node.onFrame(s1, sizeof s1, pkt));  // seq 100 is stale
 }
 
 void test_corrupted_stream_never_arms() {
   MasterLink m;
+  m.setTimeValid(true);
   std::uint8_t arm[control::kWireSize];
-  const std::size_t n = m.buildArm(arm, sizeof arm);
-
+  const std::size_t n = m.buildArm(m.nextSequence(), 0.0, arm, sizeof arm);
   NodeLink node;
   Lcg rng(0xC0FFEE);
   bool armed = false;
-  for (int r = 0; r < 100; ++r) {
+  for (int r = 0; r < 200; ++r) {
     std::uint8_t f[control::kWireSize];
     std::memcpy(f, arm, n);
-    f[rng.next() % control::kWireSize] ^= 0xFF;  // corrupt one byte
+    f[rng.next() % control::kWireSize] ^= 0xFF;
     control::Packet pkt;
-    if (node.onFrame(f, n, pkt) && pkt.command == control::Command::Arm) {
+    if (node.onFrame(f, n, pkt) && pkt.command == control::Command::Arm)
       armed = true;
-    }
   }
-  TEST_ASSERT_FALSE(armed);  // a corrupted packet never arms
+  TEST_ASSERT_FALSE(armed);
 }
 
-void test_arm_under_30pct_loss_arms_all_nodes() {
+// --- safety gating: transmit inhibit, no-TX-before-UTC ----------------------
+
+void test_transmit_inhibit_emits_nothing() {
   MasterLink m;
-  std::uint8_t arm[control::kWireSize];
-  const std::size_t n = m.buildArm(arm, sizeof arm);  // one logical arm command
-
-  const int N = config::kExpectedNodeCount;  // 11 expected nodes
-  NodeLink nodes[MasterLink::kMaxNodes];
-  bool armed[MasterLink::kMaxNodes] = {false};
-  Lcg rng(0x5EED);
-  const int kRetransmits = 12;  // Sync Master resends the arm (same bytes)
-
-  for (int r = 0; r < kRetransmits; ++r) {
-    for (int i = 0; i < N; ++i) {
-      if (rng.chance(30)) continue;  // 30% of packets dropped on this hop
-      control::Packet pkt;
-      if (nodes[i].onFrame(arm, n, pkt) &&
-          pkt.command == control::Command::Arm) {
-        armed[i] = true;
-      }
-    }
-  }
-  int count = 0;
-  for (int i = 0; i < N; ++i)
-    if (armed[i]) ++count;
-  std::printf("arm over 30%% loss, %d retransmits: %d/%d nodes armed\n",
-              kRetransmits, count, N);
-  TEST_ASSERT_EQUAL_INT(N, count);  // every node eventually armed
+  m.setTimeValid(true);
+  m.setTransmitInhibit(true);
+  std::uint8_t b[control::kWireSize];
+  TEST_ASSERT_EQUAL_UINT(0, m.buildArm(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(0, m.buildTrigger(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(0, m.buildSync(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(0, m.buildPing(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(0, m.buildDisarm(m.nextSequence(), 0.0, b, sizeof b));
+  m.setTransmitInhibit(false);
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize,
+                         m.buildArm(m.nextSequence(), 0.0, b, sizeof b));
 }
 
-void test_ping_reply_updates_rollcall() {
-  MasterLink m;
-  std::uint8_t ping[control::kWireSize];
-  const std::size_t pn = m.buildPing(ping, sizeof ping);
+void test_no_beacon_or_arm_before_utc_valid() {
+  MasterLink m;  // time not valid yet
+  std::uint8_t b[control::kWireSize];
+  TEST_ASSERT_EQUAL_UINT(0, m.buildSync(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(0, m.buildArm(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(0, m.buildTrigger(m.nextSequence(), 0.0, b, sizeof b));
+  // Ping and disarm are allowed without UTC (roll-call / safe stop).
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize,
+                         m.buildPing(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize,
+                         m.buildDisarm(m.nextSequence(), 0.0, b, sizeof b));
+  m.setTimeValid(true);
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize,
+                         m.buildSync(m.nextSequence(), 0.0, b, sizeof b));
+  TEST_ASSERT_EQUAL_UINT(control::kWireSize,
+                         m.buildArm(m.nextSequence(), 0.0, b, sizeof b));
+}
 
+// --- roll-call: slots, all appear, a silent node blocks arming --------------
+
+void test_rollcall_slots_distinct_for_expected_nodes() {
+  // Every expected id maps to a distinct index, and the slots are distinct and
+  // ordered, so 11 replies never collide.
+  std::uint32_t last = 0;
+  for (std::uint8_t i = 0; i < config::kExpectedNodeCount; ++i) {
+    const int idx = expectedNodeIndex(config::kExpectedNodeIds[i]);
+    TEST_ASSERT_EQUAL_INT(i, idx);
+    const std::uint32_t off = replySlotOffsetMs(idx);
+    if (i > 0) TEST_ASSERT_TRUE(off > last);
+    last = off;
+    // Slot wide enough to clear one reply's airtime.
+    TEST_ASSERT_TRUE(config::kReplySlotMs >= 60);
+  }
+  TEST_ASSERT_EQUAL_INT(-1, expectedNodeIndex("NOPE"));
+  TEST_ASSERT_EQUAL_INT(-1, expectedNodeIndex("ADR-99"));
+}
+
+void test_rollcall_all_appear_and_silent_node_blocks_arm() {
+  MasterLink m;
+  const std::uint8_t N = config::kExpectedNodeCount;
   NodeLink node;
-  control::Packet got;
-  TEST_ASSERT_TRUE(node.onFrame(ping, pn, got));
-  TEST_ASSERT_EQUAL(static_cast<int>(control::Command::Ping),
-                    static_cast<int>(got.command));
+  // All but the last reply.
+  for (std::uint8_t i = 0; i + 1 < N; ++i) {
+    const control::NodeReply r =
+        makeReply(config::kExpectedNodeIds[i], 1, 40, 3, 10, 0);
+    std::uint8_t buf[control::kReplyWireSize];
+    const std::size_t n = node.buildReply(r, buf, sizeof buf);
+    TEST_ASSERT_TRUE(m.onReply(buf, n, /*now_ms=*/1000 + i));
+  }
+  TEST_ASSERT_EQUAL_UINT8(N - 1, m.seenCount());
+  TEST_ASSERT_FALSE(m.allExpectedSeen());  // one silent -> arming must be blocked
 
-  control::NodeStatus st;
-  st.node = 3;
-  st.state = 2;        // ARMED
-  st.battery_dV = 39;  // 3.9 V
-  st.time_q = 3;       // GNSS
-  std::uint8_t reply[control::kWireSize];
-  const std::size_t rn = node.buildPingReply(got.sequence, st, reply, sizeof reply);
+  // The last node answers; now the roll-call is complete.
+  const control::NodeReply last =
+      makeReply(config::kExpectedNodeIds[N - 1], 1, 38, 2, 20, 3);
+  std::uint8_t buf[control::kReplyWireSize];
+  const std::size_t n = node.buildReply(last, buf, sizeof buf);
+  TEST_ASSERT_TRUE(m.onReply(buf, n, 2000));
+  TEST_ASSERT_EQUAL_UINT8(N, m.seenCount());
+  TEST_ASSERT_TRUE(m.allExpectedSeen());
+  // Fields landed in the right slot.
+  TEST_ASSERT_EQUAL_STRING(config::kExpectedNodeIds[N - 1], m.slot(N - 1).node_id);
+  TEST_ASSERT_EQUAL_UINT32(3, m.slot(N - 1).overrun_count);
 
-  TEST_ASSERT_TRUE(m.onReply(reply, rn));
-  TEST_ASSERT_TRUE(m.slot(3).seen);
-  TEST_ASSERT_EQUAL_UINT8(2, m.slot(3).state);
-  TEST_ASSERT_EQUAL_UINT8(39, m.slot(3).battery_dV);
-  TEST_ASSERT_EQUAL_UINT8(3, m.slot(3).time_q);
-  TEST_ASSERT_EQUAL_UINT8(1, m.seenCount());
+  // A reply from an unexpected id is rejected and changes nothing.
+  const control::NodeReply bogus = makeReply("GHOST", 1, 40, 3, 0, 0);
+  const std::size_t bn = node.buildReply(bogus, buf, sizeof buf);
+  TEST_ASSERT_FALSE(m.onReply(buf, bn, 3000));
+  TEST_ASSERT_EQUAL_UINT8(N, m.seenCount());
 }
 
-// --- two nodes agree on beacon time -----------------------------------------
+// --- 30% packet loss: all nodes arm, trigger once, disarm -------------------
+
+void test_arm_trigger_disarm_under_30pct_loss() {
+  MasterLink m;
+  m.setTimeValid(true);
+  const int N = config::kExpectedNodeCount;
+  NodeLink nodes[MasterLink::kMaxNodes];
+  bool got_arm[MasterLink::kMaxNodes] = {false};
+  bool got_trig[MasterLink::kMaxNodes] = {false};
+  bool got_disarm[MasterLink::kMaxNodes] = {false};
+  Lcg rng(0x5EED);
+  const int kRepeats = 12;
+
+  auto blast = [&](std::size_t len, const std::uint8_t* frame, char want,
+                   bool* flag) {
+    for (int r = 0; r < kRepeats; ++r)
+      for (int i = 0; i < N; ++i) {
+        if (rng.chance(30)) continue;  // 30% loss on this hop
+        control::Packet pkt;
+        if (nodes[i].onFrame(frame, len, pkt) &&
+            static_cast<char>(pkt.command) == want)
+          flag[i] = true;
+      }
+  };
+
+  std::uint8_t arm[control::kWireSize];
+  std::size_t an = m.buildArm(m.nextSequence(), 1.0, arm, sizeof arm);
+  blast(an, arm, 'A', got_arm);
+
+  std::uint8_t trig[control::kWireSize];
+  std::size_t tn = m.buildTrigger(m.nextSequence(), 2.0, trig, sizeof trig);
+  blast(tn, trig, 'T', got_trig);
+
+  std::uint8_t dis[control::kWireSize];
+  std::size_t dn = m.buildDisarm(m.nextSequence(), 3.0, dis, sizeof dis);
+  blast(dn, dis, 'D', got_disarm);
+
+  int a = 0, t = 0, d = 0;
+  for (int i = 0; i < N; ++i) {
+    a += got_arm[i];
+    t += got_trig[i];
+    d += got_disarm[i];
+  }
+  std::printf("30%% loss x%d: arm %d/%d, trigger %d/%d, disarm %d/%d\n",
+              kRepeats, a, N, t, N, d, N);
+  TEST_ASSERT_EQUAL_INT(N, a);
+  TEST_ASSERT_EQUAL_INT(N, t);
+  TEST_ASSERT_EQUAL_INT(N, d);
+}
+
+// --- airtime figure ---------------------------------------------------------
+
+void test_airtime_figure() {
+  const double t = lora::timeOnAirMs(7, 125000.0, 5, 14, 8, true, true, false);
+  std::printf("control-packet airtime (SF7/BW125/CR4-5, 14 B) = %.3f ms\n", t);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 46.336f, static_cast<float>(t));
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, static_cast<float>(config::kLoraAirtimeMs),
+                           static_cast<float>(t));
+}
+
+// --- two nodes agree on beacon time (double epoch) --------------------------
 
 void test_two_nodes_agree_on_beacon_time() {
-  // Each node disciplines its own Timebase from the SAME 1 Hz beacon stream, but
-  // with a different crystal error. They should report the same UTC for the same
-  // physical instant to well under a millisecond.
-  Timebase a;  // default beacon config from config.h
-  Timebase b;
+  Timebase a, b;
   const double latency = Timebase::defaultConfig().beacon_latency_s;
   auto tickA = [](double t) {
     return static_cast<std::uint64_t>(std::llround(1.0e6 * (1.0 + 30e-6) * t));
@@ -210,7 +369,6 @@ void test_two_nodes_agree_on_beacon_time() {
   auto tickB = [](double t) {
     return static_cast<std::uint64_t>(std::llround(1.0e6 * (1.0 - 25e-6) * t));
   };
-
   for (int s = 0; s <= 120; ++s) {
     const double recv = static_cast<double>(s) + latency;
     a.onBeacon(tickA(recv), static_cast<double>(s));
@@ -222,12 +380,9 @@ void test_two_nodes_agree_on_beacon_time() {
                     static_cast<int>(a.state()));
   TEST_ASSERT_EQUAL(static_cast<int>(Timebase::State::Beacon),
                     static_cast<int>(b.state()));
-
   double worst = 0.0;
   for (double t = 100.0; t <= 120.0; t += 0.1) {
-    const double ua = a.toUtc(tickA(t));
-    const double ub = b.toUtc(tickB(t));
-    const double d = std::fabs(ua - ub);
+    const double d = std::fabs(a.toUtc(tickA(t)) - b.toUtc(tickB(t)));
     if (d > worst) worst = d;
   }
   std::printf("two-node beacon agreement worst-case = %.1f us\n", worst * 1e6);
@@ -237,14 +392,20 @@ void test_two_nodes_agree_on_beacon_time() {
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc16_ccitt_false_vector);
-  RUN_TEST(test_encode_decode_roundtrip);
+  RUN_TEST(test_encode_master_decode_node);
+  RUN_TEST(test_disarm_command_decodes);
   RUN_TEST(test_bad_magic_and_crc_rejected);
-  RUN_TEST(test_status_pack_roundtrip);
+  RUN_TEST(test_reply_roundtrip_node_to_master);
+  RUN_TEST(test_command_and_reply_do_not_cross_decode);
   RUN_TEST(test_nodelink_accepts_new_rejects_repeated_sequence);
   RUN_TEST(test_nodelink_rejects_stale_sequence);
   RUN_TEST(test_corrupted_stream_never_arms);
-  RUN_TEST(test_arm_under_30pct_loss_arms_all_nodes);
-  RUN_TEST(test_ping_reply_updates_rollcall);
+  RUN_TEST(test_transmit_inhibit_emits_nothing);
+  RUN_TEST(test_no_beacon_or_arm_before_utc_valid);
+  RUN_TEST(test_rollcall_slots_distinct_for_expected_nodes);
+  RUN_TEST(test_rollcall_all_appear_and_silent_node_blocks_arm);
+  RUN_TEST(test_arm_trigger_disarm_under_30pct_loss);
+  RUN_TEST(test_airtime_figure);
   RUN_TEST(test_two_nodes_agree_on_beacon_time);
   return UNITY_END();
 }

@@ -11,6 +11,8 @@
 
 #include <SdFat.h>
 
+#include <cstring>
+
 namespace adis {
 namespace drivers {
 namespace {
@@ -88,6 +90,20 @@ std::size_t SdLogSink::readFile(const char* path, char* buf, std::size_t cap) {
   if (n <= 0) return 0;
   buf[n] = '\0';
   return static_cast<std::size_t>(n);
+}
+
+// O_APPEND / O_WRONLY / O_CREAT are SdFat oflags (common/FsApiConstants.h). A
+// separate FsFile handle keeps this off the current-capture file.
+bool SdLogSink::appendLine(const char* path, const char* line) {
+  if (!mounted_ && !begin()) return false;
+  FsFile f;
+  if (!f.open(path, O_WRONLY | O_CREAT | O_APPEND)) return false;
+  const std::size_t n = std::strlen(line);
+  bool ok = (f.write(reinterpret_cast<const std::uint8_t*>(line), n) == n);
+  ok = (f.write(reinterpret_cast<const std::uint8_t*>("\n"), 1) == 1) && ok;
+  f.sync();
+  f.close();
+  return ok;
 }
 
 }  // namespace drivers

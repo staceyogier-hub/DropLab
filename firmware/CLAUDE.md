@@ -56,17 +56,46 @@ at the repo root (which keeps its own `CLAUDE.md`).
 | ISM330DHCX | IMU (accel + gyro), swappable | SPI | CS 9 |
 | BMP390 | barometric altitude | I2C (`Wire`) | SDA 18 / SCL 19 |
 | NEO-M9N | GNSS + 1PPS | UART (`Serial1`) | RX 0 / TX 1 @ 38400, PPS pin 5 |
-| RFM95W | 915 MHz LoRa (control only) | SPI | CS 38 / INT 37 / RST 36 |
+| RFM95W | 915 MHz LoRa (control only) | **SPI1** | MOSI1 26 / SCK1 27 / MISO1 39 / CS 38 / INT 37 / RST 36 |
 | DS3231 | RTC (timebase fallback) | I2C (`Wire`) | SDA 18 / SCL 19 |
-| ADS1220 | load-link ADC | SPI mode 1 | CS 14 / DRDY 15 (+ CS 16/17/20/21) |
+| ADS1220 ×≤5 | load-link ADC | SPI mode 1 (bus **SPI**) | CS 14/16/17/20/21; ext CLK pin 33; ch0 DRDY 15 (fallback DRDY 15/23/24/25/28) |
 | LED | status | GPIO | pin 2 |
 | Battery sense | 2:1 divider, 1S2P 18650 | ADC | A8 / pin 22 |
 | SD card | binary log | SDIO | built-in socket (SdFat `SdioConfig(FIFO_SDIO)`) |
 
 ADS1220 load link: SPI mode 1, turbo, 2000 SPS, PGA 128, ratiometric with REF on REFP0/REFN0, bridge
-on AIN0/AIN1. The shared SPI bus (SCK 13 / MOSI 11 / MISO 12) is used by every SPI device, so drivers
-must set the SPI mode per transaction. Authoritative pin source is `ADR_carrier_connections.csv`;
-until restored, `include/board_pins.h` holds the spec values and must be reconciled against it.
+on AIN0/AIN1. **Bus split (open questions #3/#7, resolved):** the sampled SPI sensors (ADXL375,
+ISM330DHCX, every ADS1220) share **SPI** (SCK 13 / MOSI 11 / MISO 12) and are touched **only from the
+sampling interrupt once armed**; the **RFM95W moves to SPI1** (MOSI1 26 / SCK1 27 / MISO1 39, with
+`SPI1.setMISO(39)`; CS 38 / INT 37 / RST 36) and is touched **only from the main loop**. Drivers set
+the SPI mode per transaction. Authoritative pin source is `ADR_carrier_connections.csv`; until
+restored, `include/board_pins.h` holds the spec/decision values (UNVERIFIED) and must be reconciled.
+
+## Sampling architecture (open question #3, resolved)
+- **STRUCT (500 Hz):** the `IntervalTimer` tick drives the sample (unchanged).
+- **Force nodes (CANOPY / EXTRACT / TENSION):** the **ADS1220 DRDY falling edge is the sample clock** —
+  the load channel is **timestamped and read inside the DRDY interrupt**, never on an IntervalTimer
+  tick; the IMU on a force node is read on the **same edge**. The row rate is therefore the
+  converter's true rate (nominally 2000 SPS ± oscillator tolerance); every row carries its **true
+  timestamp**. `tools/adr2csv.py` resamples to a uniform grid and reports the **measured** rate,
+  because the downstream filters assume uniform sampling.
+- **TENSION, 5 channels (preferred):** one **common external clock** on the ADS1220 CLK pins from
+  Teensy **pin 33** (FlexPWM, as near 4.096 MHz as the timer allows — **state the achieved frequency
+  and the resulting sample rate**). START/SYNC is issued to each device in turn and the **fixed skew
+  measured and reported**. **Channel-0 DRDY (pin 15) is the sample clock for all five**; all five are
+  read in that interrupt, and the total read time must leave **≥ 50 % of the period free**. At
+  start-up and once a second every device is checked to show data-ready when channel 0 does; if any
+  channel falls out of step the samples are **flagged** and a **fault** raised.
+- **TENSION fallback (`-D ADIS_ADS1220_INTERNAL_CLOCK`):** internal oscillators, a DRDY line per
+  device on pins **15 / 23 / 24 / 25 / 28**, each read and timestamped on its own edge.
+- **Bus safety:** the sampling interrupt is highest priority; **no main-loop code touches SPI after
+  arming** (a debug-build assertion catches any violation); pre-arm sensor configuration happens from
+  the main loop with the sampling interrupt disabled. Radio I/O is on SPI1 in the main loop, so
+  beacon/roll-call traffic cannot delay or drop a sample.
+- **UNVERIFIED:** the external-clock frequency range, CLK-pin availability on the Olimex BB-ADS1220,
+  and all pin choices (33, 23/24/25/28). Whether the ADS1220 needs a **register setting to accept an
+  external clock** is an **open datasheet question** — not guessed (Rule 11); the clock-source step is
+  isolated and inert until confirmed.
 
 ## Node roles (one firmware image per role, chosen by a build flag)
 The role is selected by `-D ADIS_ROLE=ADIS_ROLE_*` per PlatformIO env — never by editing `config.h`.
@@ -98,19 +127,29 @@ third-party warnings never mask ours.
 All five production images **plus the two fake-sensor bench images** (`adr_struct_fake`,
 `adr_tension_fake`) build with **zero warnings** at `-Wall -Wextra` on project code
 (`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). The full test gate (`make test`) is
-**78/78 Unity host tests passing** across 12 suites (ring buffer, pre-trigger window, sample
+**104/104 Unity host tests passing** across 15 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, trigger engine incl. debounce, binary log format + CRC-32, node
 state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
-parser, LoRa packet codec + link, ADS1220 command/register/decode helpers) **plus the host
+parser, LoRa packet codec + link + roll-call/loss/inhibit/gating/airtime, **Sync Master app**
+(`test_syncmaster`), **radio-during-logging** (`test_radio_logging`), **5-channel data-ready
+cross-check** (`test_channel_sync`), ADS1220 command/register/decode helpers) **plus the host
 round-trip integration test**
 (`tools/test_roundtrip.py`: firmware-written file → `adr2csv.py` bit-exact for values and exact to
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
-gap reported) **plus the bench-report self-test** (`tools/adr_report.py --selftest`: a synthesised
-capture is reported correctly and `adr2csv` skips the type-4 write-latency records).
+gap reported) **plus the uniform-resample / measured-rate test** (`tools/test_resample.py`: a ±2 %
+off-nominal converter produces gap-free rows that `adr2csv --resample` maps to a uniform grid and
+reports the measured rate — 2040 Hz fast, 1960 Hz slow) **plus the bench-report self-test**
+(`tools/adr_report.py --selftest`: a synthesised capture is reported correctly and `adr2csv` skips
+the type-4 write-latency records).
 
-Measured (host, simulated radio) from the LoRa suite: arming over a 30 %-loss link reaches all 11
-nodes within the retransmit budget; a corrupted packet never arms or triggers; two nodes disciplined
-to the same beacon (±30/−25 ppm crystals, 120 beacons) agree to **0.6 µs**.
+Measured (host, simulated radio) from the LoRa suite: a 14-byte control packet's time-on-air
+(SF7/BW125/CR4-5, preamble 8, explicit header, CRC on) is **46.336 ms**; arm / trigger / disarm each
+reach all 11 nodes under a 30 %-loss link within the retransmit budget (**11/11, 11/11, 11/11**); a
+corrupted packet never arms or triggers; two nodes disciplined to the same beacon agree to **1.0 µs**.
+The radio-during-logging suite confirms that with the radio on its own bus (SPI1), an hour of
+beacon/roll-call traffic concurrent with 2000 Hz logging causes **zero late or missed samples and zero
+overruns**, whereas forcing both onto one bus does produce misses — i.e. the bus split is load-bearing,
+not decorative.
 
 **What this session added:** the node capture **state machine** (`core/node_state.h`,
 IDLE/CONFIG/ARMED/LOGGING/POST/OFFLOAD with Rule-7 triggers incl. tension-as-trigger), a
@@ -126,6 +165,28 @@ host-tested `core/ads1220.h`) is now implemented from the TI SBAS501D register d
 the TENSION node (counts → kN via the SD calibration store); its `begin()` reads the config
 registers back and compares, so a missing or mis-wired device makes the node refuse to arm rather
 than log zeros. Register values are **UNVERIFIED** until read back on hardware (Rule 11).
+
+**What the current session added (Sync Master + OQ#3/#7):** the whole Sync Master application logic
+now lives framework-free in `core/master_app.{h,cpp}` (`MasterController` behind `IFrameTx` /
+`IEventSink` / `IConsoleOut` ports, host-tested by `test_syncmaster`): absolute-UTC gating that
+refuses to arm before time is valid, the arm/trigger/disarm safety interlocks (hold ≥ 1 s *or* typed
+confirm, trigger only when armed, refuse-arm-if-a-node-is-silent unless a logged override, every
+command sent 3× under one sequence number), transmit inhibit (console/button → RADIO OFF, for
+aircraft), the 0xAE roll-call receive path, an SD event log and a 4-line OLED model that inverts on
+fault, and a boot-safe start (radio **off** on every boot, incl. watchdog reboot — chosen because
+the reset cause cannot be read without an unverified register, Rule 11). `syncmaster.cpp` is now a
+thin hardware wiring of that controller (RFM95W on SPI1, buttons on pins 2/3, open-drain wired
+trigger on pin 6, status LED on pin 4). On the node side, `main.cpp` gained the char-command +
+disarm + 0xAE-reply path, a DRDY-driven sample scheduler for the force nodes (`app/drdy_scheduler`),
+the SPI/SPI1 bus split with a debug-build assertion (`app/bus_guard`) that traps any main-loop SPI
+touch after arming, and (TENSION) the once-a-second 5-channel data-ready cross-check
+(`core/channel_sync.h`) that raises a fault and flags rows if a channel falls out of step. The
+ADS1220 driver got the 500 µs RESET→WREG delay, the pin-33 FlexPWM external-clock start
+(`analogWriteFrequency`/`analogWrite`, documented Arduino API — no invented register), a
+`readAllRaw()` / `dataReadyMask()` for the shared-interrupt read, and an **isolated, inert**
+clock-source step pending the datasheet question. `tools/adr2csv.py` gained opt-in `--resample` to a
+uniform grid + a measured-rate report (default behaviour unchanged, so the bit-exact round-trip still
+holds). All of the above is **host-tested but not hardware-run**; see the UNVERIFIED list.
 
 Measured timebase worst-cases (simulated 30 ppm fast, 0.003 ppm/s drifting crystal): locked error
 **8.1 µs** (≪ 100 µs target); after PPS loss the reported error bound stays above the true error for
@@ -257,8 +318,20 @@ from the role flag.
   format/CRC, but the latency *values* are only meaningful on real hardware (bench procedure).
 - `kNodeIndex` in `main.cpp` is a `0` placeholder: the real per-unit id/index mapping comes from the
   SD calibration file (Rule 8, open question #9).
-- `include/board_pins.h` is from the written spec, not `ADR_carrier_connections.csv`. DRDY pins for
-  ADS1220 CS 16/17/20/21 are not specified (only DRDY 15, for CS 14).
+- `include/board_pins.h` is from the written spec + the OQ#3/#7 decisions, not the (still-lost)
+  `ADR_carrier_connections.csv`. The **SPI1 radio pins** (MOSI1 26 / SCK1 27 / MISO1 39), the
+  **ADS1220 external clock pin 33**, and the **TENSION fallback DRDY pins 23/24/25/28** are decision
+  values, UNVERIFIED until the CSV is restored and the board is in hand.
+- **ADS1220 external common clock** (pin 33, FlexPWM, target ~4.096 MHz): the **achieved frequency and
+  resulting sample rate**, the **external-clock frequency range**, and **CLK-pin availability on the
+  Olimex BB-ADS1220** are UNVERIFIED. Whether the ADS1220 needs a **register setting to accept an
+  external clock** is an outstanding datasheet question — the clock-source step is isolated and inert
+  until confirmed (no invented register value, Rule 11).
+- **Force-node DRDY-driven sampling** and the **5-channel data-ready cross-check / out-of-step fault**
+  are host-modelled and host-tested (`core/channel_sync.h`), but the DRDY interrupt attach, the
+  START/SYNC skew, and the ≥ 50 % period read-budget have **not been measured on hardware**.
+- **ADS1220 RESET→WREG delay** of 500 µs (`delayMicroseconds(500)`) is added per the supplied
+  datasheet direction; UNVERIFIED on hardware.
 
 ## Open questions (resolve before writing drivers / freezing the log format)
 1. **Restore the reference files** — `ADR_Firmware/`, `SyncMaster/`, `ADR_carrier_connections.csv`.
@@ -267,16 +340,24 @@ from the role flag.
    Also confirm the **LoRa radio parameters** (frequency / power / duty cycle in `config.h`) against
    the Australian 915 MHz class licence (ACMA LIPD), and the **node-id → roll-call index** mapping
    (`kNodeIndex`, open question #9).
-3. **ADS1220 multi-channel** — the register config + read/decode are implemented (`core/ads1220.h`,
-   `drivers/ads1220_load_adc`), but still open: DRDY pins for CS 16/17/20/21; servicing 5 devices at
-   2000 SPS on one SPI bus; whether to gate reads on DRDY vs the sample tick (currently the tick,
-   continuous mode); and SPI-bus arbitration between the sample-tick reads and the main-loop radio.
+3. **ADS1220 multi-channel — RESOLVED** (see **Sampling architecture**): the DRDY falling edge is the
+   sample clock on force nodes (timestamp + read in the interrupt); the 5-channel TENSION node uses a
+   common external clock on pin 33 with channel-0 DRDY (pin 15) as the shared sample clock, an
+   internal-oscillator + per-device-DRDY fallback behind `ADIS_ADS1220_INTERNAL_CLOCK`,
+   read-all-in-one-interrupt with a ≥ 50 % period budget, and a per-second data-ready cross-check that
+   flags rows and raises a fault if a channel falls out of step. Pin choices and whether the ADS1220
+   needs a register setting to accept an external clock remain **UNVERIFIED** (datasheet question
+   outstanding — not guessed, Rule 11).
 4. **GNSS velocity convention** — NEO-M9N UBX `velD` sign vs "vz negative for descent".
 5. **Attitude** — confirm roll/pitch/yaw are derived on the host converter, not fused on the node.
 6. **Sensor libraries** — which libraries for ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W (each to
    be pinned, not guessed). `SdFat@2.3.1` is chosen for SD; the ADS1220 is driven register-level (no
    library) from the supplied datasheet detail.
-7. **LoRa direction** — does an ADR ever transmit (ping/ack), or only receive arm/trigger/sync?
+7. **LoRa direction — RESOLVED:** an ADR **does transmit** — the 0xAE ping reply for the roll-call
+   (`core/radio_link.h`), in a slot derived from its node-id — as well as receiving
+   arm/trigger/sync/disarm. The RFM95W is on **SPI1** (its own bus, main-loop only); the sampled
+   sensors keep **SPI** (sampling-interrupt only, once armed), so radio traffic never contends with
+   the sample path.
 8. **Pre/post-trigger windows** — confirm `PRETRIGGER_S` (currently 2.0 s history) and the
    post-trigger duration. The ISR→main ring is now sized separately for write-latency only
    (`kRingSeconds`, 0.25 s); confirm both against the reference.
