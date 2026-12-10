@@ -37,6 +37,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -101,13 +102,35 @@ class Timebase {
   void service(std::uint64_t now_tick);
 
   // --- outputs -------------------------------------------------------------
+  // toUtc() runs in the sampling ISR. It reads the affine model through one
+  // atomic pointer load (see the Model note below), so it never observes a
+  // half-updated model while the main loop / PPS ISR is disciplining the clock.
   double toUtc(std::uint64_t tick) const;  // monotonic non-decreasing in tick
   State state() const { return state_; }
   Source source() const { return source_; }
   double estErrorS() const { return est_err_s_; }
   bool locked() const { return state_ == State::Gnss || state_ == State::Beacon; }
   bool hasModel() const { return have_model_; }
-  double rateSecPerTick() const { return rate_; }
+  double rateSecPerTick() const { return currentRate(); }
+
+  // Reader-safety instrumentation (host tests only). The model is published to
+  // the ISR reader by swapping an atomic pointer between two buffers; these let
+  // a test confirm that a reader holding the pre-update model id still reads the
+  // OLD, self-consistent model after a new one is adopted (no torn read).
+  struct ModelView {
+    double ref_tick;
+    double ref_utc;
+    double rate;
+  };
+  ModelView activeModel() const {
+    const Model* m = active_;
+    return ModelView{m->ref_tick, m->ref_utc, m->rate};
+  }
+  const void* activeModelId() const { return static_cast<const void*>(active_); }
+  ModelView modelById(const void* id) const {
+    const Model* m = static_cast<const Model*>(id);
+    return ModelView{m->ref_tick, m->ref_utc, m->rate};
+  }
 
   // Drain pending state-change events (the firmware persists them, Rule 6).
   // Returns the number written to out[0..cap).
@@ -126,11 +149,26 @@ class Timebase {
 
   Config cfg_;
 
-  // Affine model.
+  // Affine model, double-buffered for lock-free publication. toUtc() runs in the
+  // sampling ISR; the discipline inputs (onPpsEdge from the PPS ISR, onBeacon /
+  // onRtc from the main loop) are the single logical writer. adoptModel() fills
+  // the INACTIVE buffer and publishes it with ONE atomic pointer store, so a
+  // reader sees either the whole old model or the whole new one, never a torn
+  // mix of the two. Mirrors the SPSC doctrine in core/ring_buffer.h: a naturally
+  // aligned pointer store is atomic on the Cortex-M7, and atomic_signal_fence
+  // orders the field writes before the pointer publish (and the publish before
+  // the field reads on the consumer side).
+  struct Model {
+    double ref_tick = 0.0;
+    double ref_utc = 0.0;
+    double rate = 1.0e-6;  // seconds per tick
+  };
+  double currentRate() const { return active_->rate; }
+
   bool have_model_ = false;
-  double ref_tick_ = 0.0;
-  double ref_utc_ = 0.0;
-  double rate_ = 1.0e-6;  // seconds per tick
+  Model model_[2]{};
+  Model* volatile active_ = &model_[0];  // published model (read by the ISR)
+  double provisional_rate_ = 1.0e-6;     // LSQ slope staged by recomputeFit
 
   // Fit window (current disciplining source only).
   double win_t_[kFitCapacity] = {0};

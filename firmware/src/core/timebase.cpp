@@ -1,6 +1,7 @@
 // ADIS ADR firmware — core/timebase.cpp
 #include "core/timebase.h"
 
+#include <atomic>
 #include <cmath>
 
 #include "config.h"
@@ -29,12 +30,18 @@ Timebase::Timebase(const Config& cfg) : cfg_(cfg) {
   if (cfg_.window < 2) cfg_.window = 2;
   if (cfg_.window > kFitCapacity) cfg_.window = kFitCapacity;
   if (cfg_.nominal_tps <= 0.0) cfg_.nominal_tps = 1.0e6;
-  rate_ = 1.0 / cfg_.nominal_tps;
+  const double r = 1.0 / cfg_.nominal_tps;
+  model_[0].rate = r;
+  model_[1].rate = r;
+  active_ = &model_[0];
+  provisional_rate_ = r;
 }
 
 // --- affine model ----------------------------------------------------------
 double Timebase::toUtc(std::uint64_t tick) const {
-  return ref_utc_ + rate_ * (static_cast<double>(tick) - ref_tick_);
+  const Model* m = active_;                             // atomic pointer load
+  std::atomic_signal_fence(std::memory_order_acquire);  // publish before fields
+  return m->ref_utc + m->rate * (static_cast<double>(tick) - m->ref_tick);
 }
 
 void Timebase::adoptModel(std::uint64_t tick, double raw_utc, double new_rate) {
@@ -43,9 +50,14 @@ void Timebase::adoptModel(std::uint64_t tick, double raw_utc, double new_rate) {
   const double old_val = have_model_ ? toUtc(tick) : raw_utc;
   const double adj = old_val - raw_utc;
   const double guard = (adj > 0.0 ? adj : 0.0);
-  ref_tick_ = static_cast<double>(tick);
-  ref_utc_ = raw_utc + guard;
-  rate_ = new_rate;
+  // Fill the INACTIVE buffer, then publish it with one atomic pointer store, so
+  // the sampling ISR reader never sees a half-written model (torn read).
+  Model* next = (active_ == &model_[0]) ? &model_[1] : &model_[0];
+  next->ref_tick = static_cast<double>(tick);
+  next->ref_utc = raw_utc + guard;
+  next->rate = new_rate;
+  std::atomic_signal_fence(std::memory_order_release);  // fields before publish
+  active_ = next;
   have_model_ = true;
   offset_bias_ = guard;  // known phase we are carrying ahead of the raw edge
 }
@@ -91,7 +103,7 @@ void Timebase::recomputeFit() {
     if (r > resid) resid = r;
   }
   fit_resid_max_ = resid;
-  rate_ = b;  // provisional; adoptModel re-sets with the guard
+  provisional_rate_ = b;  // staged slope; adoptModel publishes it with the guard
 }
 
 bool Timebase::isOutlier(std::uint64_t tick, double utc, double threshold) const {
@@ -151,10 +163,10 @@ void Timebase::onPpsEdge(std::uint64_t tick, double utc_second) {
 
   if (win_count_ >= 2) {
     recomputeFit();
-    adoptModel(tick, utc_second, rate_);  // raw anchor on the exact PPS second
+    adoptModel(tick, utc_second, provisional_rate_);  // anchor on the exact PPS second
     setState(State::Gnss, tick, lockedErr());
   } else {
-    adoptModel(tick, utc_second, rate_);  // provisional offset, keep last rate
+    adoptModel(tick, utc_second, currentRate());  // provisional offset, keep last rate
   }
 }
 
@@ -190,10 +202,10 @@ void Timebase::onBeacon(std::uint64_t tick, double utc_sent) {
 
   if (win_count_ >= 2) {
     recomputeFit();
-    adoptModel(tick, utc, rate_);
+    adoptModel(tick, utc, provisional_rate_);
     setState(State::Beacon, tick, lockedErr());
   } else {
-    adoptModel(tick, utc, rate_);
+    adoptModel(tick, utc, currentRate());
   }
 }
 
@@ -204,7 +216,7 @@ void Timebase::onRtc(std::uint64_t tick, double utc) {
     return;
   }
   source_ = Source::Rtc;
-  adoptModel(tick, utc, rate_);  // nominal rate; RTC is not rate-disciplined
+  adoptModel(tick, utc, currentRate());  // nominal rate; RTC is not rate-disciplined
   setState(State::Unlocked, tick, cfg_.rtc_error_s);
 }
 
@@ -215,7 +227,7 @@ void Timebase::service(std::uint64_t now_tick) {
       if ((now_tick - last_pps_tick_) > cfg_.pps_timeout_ticks) {
         holdover_entry_err_ = lockedErr();
         double dt = (static_cast<double>(now_tick) -
-                     static_cast<double>(last_fit_tick_)) * rate_;
+                     static_cast<double>(last_fit_tick_)) * currentRate();
         if (dt < 0.0) dt = 0.0;
         const double err = holdover_entry_err_ +
                            (cfg_.holdover_rate_unc_ppm * 1e-6) * dt +
@@ -230,7 +242,7 @@ void Timebase::service(std::uint64_t now_tick) {
       if ((now_tick - last_beacon_tick_) > cfg_.beacon_timeout_ticks) {
         holdover_entry_err_ = lockedErr();
         double dt = (static_cast<double>(now_tick) -
-                     static_cast<double>(last_fit_tick_)) * rate_;
+                     static_cast<double>(last_fit_tick_)) * currentRate();
         if (dt < 0.0) dt = 0.0;
         const double err = holdover_entry_err_ +
                            (cfg_.holdover_rate_unc_ppm * 1e-6) * dt +
@@ -249,7 +261,7 @@ void Timebase::service(std::uint64_t now_tick) {
         setState(State::Unlocked, now_tick, err);
       } else {
         double dt = (static_cast<double>(now_tick) -
-                     static_cast<double>(last_fit_tick_)) * rate_;
+                     static_cast<double>(last_fit_tick_)) * currentRate();
         if (dt < 0.0) dt = 0.0;
         est_err_s_ = holdover_entry_err_ +
                      (cfg_.holdover_rate_unc_ppm * 1e-6) * dt +

@@ -21,6 +21,7 @@
 
 #include <cstdint>
 
+#include "core/tick_extend.h"
 #include "hal/clock.h"
 
 namespace adis {
@@ -31,10 +32,11 @@ class TeensyClock : public hal::IMonotonicClock {
     std::uint32_t primask;
     __asm__ volatile("mrs %0, primask" : "=r"(primask));  // save IRQ state
     __asm__ volatile("cpsid i" ::: "memory");             // mask IRQs
-    const std::uint32_t now = micros();
-    if (now < last_us_) high_ += 0x100000000ULL;  // 32-bit wrap carry
-    last_us_ = now;
-    const std::uint64_t t = high_ + now;
+    // The 32->64-bit wrap arithmetic is the host-tested core::TickExtender
+    // (test/test_timebase_wrap); this layer only adds the PRIMASK critical
+    // section so the read-modify-write is atomic across the sampling ISR and
+    // the main loop (Rule 2/3).
+    const std::uint64_t t = ext_.update(micros());
     if (!primask) __asm__ volatile("cpsie i" ::: "memory");  // restore if was on
     return t;
   }
@@ -42,8 +44,7 @@ class TeensyClock : public hal::IMonotonicClock {
   double ticksPerSecond() const override { return 1.0e6; }
 
  private:
-  mutable std::uint32_t last_us_ = 0;
-  mutable std::uint64_t high_ = 0;  // accumulated wraps << 32
+  mutable TickExtender ext_;
 };
 
 }  // namespace adis

@@ -134,10 +134,16 @@ third-party warnings never mask ours.
 
 ### Build results (this session)
 All five production images **plus the two fake-sensor bench images** (`adr_struct_fake`,
-`adr_tension_fake`) build with **zero warnings** at `-Wall -Wextra` on project code
-(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). The full test gate (`make test`) is
-**104/104 Unity host tests passing** across 15 suites (ring buffer, pre-trigger window, sample
-scheduler, disciplined timebase, trigger engine incl. debounce, binary log format + CRC-32, node
+`adr_tension_fake`) build successfully at `-Wall -Wextra`
+(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). Project code is warning-free **except
+one pre-existing `-Wformat-truncation` in `core/master_app.cpp:437`** (Sync Master OLED line, a `%d`
+satellite/source count into a fixed field — benign because the inputs are bounded, but it keeps the
+gate from being clean and should be fixed). The sampling path and the timebase compile clean. The
+full test gate (`make test`) is
+**108/108 Unity host tests passing** across 17 suites (ring buffer, pre-trigger window, sample
+scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
+**source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
+trigger engine incl. debounce, binary log format + CRC-32, node
 state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
 parser, LoRa packet codec + link + roll-call/loss/inhibit/gating/airtime, **Sync Master app**
 (`test_syncmaster`), **radio-during-logging** (`test_radio_logging`), **5-channel data-ready
@@ -346,6 +352,37 @@ from the role flag.
   START/SYNC skew, and the ≥ 50 % period read-budget have **not been measured on hardware**.
 - **ADS1220 RESET→WREG delay** of 500 µs (`delayMicroseconds(500)`) is added per the supplied
   datasheet direction; UNVERIFIED on hardware.
+
+### Sampling-path timing audit findings (carry forward)
+- **Timebase model is read in the sampling ISR — now published lock-free.** `Timebase::toUtc()`
+  runs in the sampling ISR (`app/sampling.cpp` `onSampleTick`) while the main loop (`onBeacon`/
+  `onRtc`) and the future PPS ISR (`onPpsEdge`) rewrite the affine model. The model is now published
+  by filling an inactive buffer and swapping an atomic pointer (`core/timebase.{h,cpp}` `adoptModel`,
+  mirroring the `core/ring_buffer.h` SPSC doctrine), host-tested by
+  `test_timebase_discontinuity::test_model_publish_is_atomic`, so a reader can no longer observe a
+  torn (half-updated) model. **Remaining hardware-day item:** only ONE context may `adoptModel()` at
+  a time; the on-target PPS-edge driver must serialise its adopt against the main-loop beacon adopt
+  (a brief interrupt mask). The logic already makes PPS and beacon time-exclusive (beacon
+  early-returns while PPS is fresh, `timebase.cpp`), but the driver must preserve that.
+- **Sampling-interrupt priority is not set (UNVERIFIED / design gap).** This file and
+  `app/drdy_scheduler.h` say the sampling interrupt must be highest priority, but neither
+  `IntervalTimerScheduler::start` (`src/app/interval_scheduler.cpp`) nor `DrdyScheduler::start`
+  (`src/app/drdy_scheduler.cpp`) sets an NVIC priority — both run at the Teensy default (128). A
+  concurrent equal-priority ISR (USB, SysTick, a future PPS edge) can delay servicing a sample edge
+  and add jitter to the ISR-entry timestamp. The value must be chosen and bench-validated (Rule
+  11/3), so it is deliberately NOT set blindly; `IntervalTimer::priority()` is the documented hook
+  for the timer path, and the GPIO/DRDY path needs the vendor IRQ mapping confirmed on hardware.
+- **µs-counter wrap is covered.** The 32→64-bit tick extension lives in host-testable
+  `core/tick_extend.h` (used by `app/teensy_clock.h` inside its PRIMASK critical section) and is
+  tested across the 2³² µs (~71.6 min) wrap by `test_timebase_wrap`. UNVERIFIED only in that the
+  PRIMASK save/restore sequence itself is not bench-run.
+- **CANOPY/EXTRACT force-node DRDY is inert (observation).** A non-fake CANOPY/EXTRACT build selects
+  `DrdyScheduler` on `kLoadAdcDrdy0` (`src/main.cpp`) but instantiates no ADS1220 and sets
+  `setSensorsHealthy(false)`, so it refuses to arm; that DRDY sample-clock path stays inert until the
+  motion-sensor drivers are written.
+- **Pre-existing build warning.** `core/master_app.cpp:437` emits `-Wformat-truncation` on this
+  toolchain (Sync Master OLED `%d`); benign (bounded inputs) but the gate is not clean until it is
+  fixed.
 
 ## Open questions (resolve before writing drivers / freezing the log format)
 1. **Reference files** — the connection lists are **restored** (`hardware/*.csv`, board_pins reconciled
