@@ -30,7 +30,7 @@
 #include "board_pins.h"
 #include "core/log_format.h"
 #include "core/log_writer.h"
-#include "core/time_sync.h"
+#include "core/timebase.h"
 #include "core/triggers.h"
 #include "drivers/sd_log_sink.h"
 #include "platform.h"
@@ -45,7 +45,7 @@ constexpr std::uint32_t kFirmwareVersion = (1u << 16) | (0u << 8) | 0u;
 constexpr float kPostTriggerSeconds = 10.0f;
 
 TeensyClock g_clock;
-TimeSync g_time(config::kNominalTicksPerSecond);
+Timebase g_time;  // disciplined UTC timebase (Rule 6); defaults from config.h
 Sampler::Inputs g_inputs{&g_clock, &g_time, nullptr,
                          nullptr,  nullptr, nullptr};  // sensors: drivers TBD
 Sampler g_sampler(g_inputs);
@@ -89,7 +89,7 @@ logfmt::HeaderInfo buildHeader() {
   h.firmware_version = kFirmwareVersion;
   h.role = ADIS_ROLE;
   h.row_rate_hz = config::kSampleRateHz;
-  h.time_source = static_cast<std::uint8_t>(g_time.source());
+  h.time_source = static_cast<std::uint8_t>(g_time.state());
   h.calibration_in_use = false;  // set once the SD calibration file is loaded
   h.start_utc_us = nowUtcUs();
   h.est_time_error_us =
@@ -118,8 +118,9 @@ void setup() {
   Serial.begin(115200);
   g_console.begin();
 
-  // Placeholder timebase anchor until the GNSS/RTC drivers discipline it.
-  g_time.discipline(g_clock.ticks(), 0.0, TimeSync::Source::Rtc, 1.0);
+  // Placeholder timebase anchor (RTC fallback) until the GNSS PPS / Sync Master
+  // beacon drivers feed g_time.onPpsEdge() / onBeacon() to discipline it.
+  g_time.onRtc(g_clock.ticks(), 0.0);
 
   g_sampler.begin();
 
@@ -138,8 +139,32 @@ void setup() {
   g_last_flush_ms = millis();
 }
 
+// Drain timebase state changes to the log and serial (Rule 6).
+void logTimeStateChanges() {
+  Timebase::StateChange ev[8];
+  const std::size_t n = g_time.drainStateChanges(ev, 8);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::int64_t t_us =
+        static_cast<std::int64_t>(std::llround(ev[i].utc_s * 1.0e6));
+    const std::int64_t e_us =
+        static_cast<std::int64_t>(std::llround(ev[i].est_err_s * 1.0e6));
+    if (g_writer.open()) {
+      g_writer.writeTimeState(t_us, static_cast<std::uint8_t>(ev[i].to),
+                              static_cast<std::uint8_t>(g_time.source()), e_us);
+    }
+    Serial.print(F("timebase state="));
+    Serial.print(static_cast<int>(ev[i].to));
+    Serial.print(F(" est_err_us="));
+    Serial.println(static_cast<long>(e_us));
+  }
+}
+
 void loop() {
   g_console.poll();
+
+  // Advance the disciplined timebase and persist any state change (Rule 6).
+  g_time.service(g_clock.ticks());
+  logTimeStateChanges();
 
   if (!g_capturing) {
     // Pre-trigger phase: roll samples through the history window (Rule 7).

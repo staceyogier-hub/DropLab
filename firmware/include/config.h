@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "core/sample_record.h"  // kMaxLoadChannels
@@ -91,8 +92,30 @@ constexpr const char* kRoleName = "SYNCMASTER";
 #error "Unknown ADIS_ROLE"
 #endif
 
-// --- Timebase (Rule 6): Teensy micros64() is 1 MHz nominal ---
+// --- Timebase (Rule 6): Teensy micros() is 1 MHz nominal ---
 constexpr double kNominalTicksPerSecond = 1.0e6;
+
+// Discipline/estimator tunables for core/timebase.h. All times are in SECONDS
+// unless the name says otherwise. These bound a modest TCXO/crystal; they are
+// deliberately conservative so the reported error is always an upper bound.
+constexpr std::size_t kTimebaseWindow = 32;      // PPS/beacon pairs in the LSQ fit
+constexpr double kPpsOutlierS = 0.0015;          // reject a pulse this far off the fit
+constexpr double kBeaconOutlierS = 0.010;        // beacon packets are coarser
+constexpr double kPpsFloorErrS = 1.0e-6;         // PPS capture jitter floor (1 us)
+constexpr double kBeaconFloorErrS = 500.0e-6;    // beacon latency jitter floor (500 us)
+constexpr double kRtcErrorS = 1.0;               // DS3231 free-run absolute error (+/-1 s)
+constexpr double kBeaconRadioLatencyS = 2.0e-3;  // fixed Sync Master -> node air latency
+
+// Timeouts before a locked source is declared lost (ticks, at nominal rate).
+constexpr std::uint64_t kPpsTimeoutTicks = 2'500'000;      // 2.5 s (miss >1 pulse)
+constexpr std::uint64_t kBeaconTimeoutTicks = 5'000'000;   // 5 s
+constexpr std::uint64_t kHoldoverMaxTicks = 1'800'000'000; // 30 min then drop to RTC
+
+// Holdover error growth: reported_err = e_entry + rate_unc*dt + drift*dt^2.
+// rate_unc bounds the residual frequency error at the moment of loss; drift
+// bounds how fast the oscillator frequency itself moves (ppm per second).
+constexpr double kHoldoverRateUncPpm = 0.2;      // +/-0.2 ppm residual rate error
+constexpr double kHoldoverDriftPpmPerS = 0.01;   // <=0.01 ppm/s frequency drift bound
 
 // --- Trigger / pre-trigger (Rule 7). Defaults; per-unit values may override. -
 constexpr float kPretriggerSeconds = 2.0f;   // PRETRIGGER_S history window

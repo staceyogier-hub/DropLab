@@ -39,10 +39,14 @@ NAME_LEN = 16
 
 REC_SAMPLE = 1
 REC_TRIGGER = 2
+REC_TIMESTATE = 3
 TRIGGER_RECORD_SIZE = 16
+TIMESTATE_RECORD_SIZE = 24
 
 ROLE_TENSION = 4
-TIME_SOURCE_NAMES = {0: "none", 1: "rtc", 2: "beacon", 3: "pps"}
+# header.time_source and time-state records carry the Timebase state.
+STATE_NAMES = {0: "unlocked", 1: "beacon", 2: "gnss", 3: "holdover"}
+SOURCE_NAMES = {0: "none", 1: "rtc", 2: "beacon", 3: "pps"}
 TRIGGER_SOURCE_NAMES = {0: "none", 1: "g_threshold", 2: "kn_threshold",
                         3: "radio", 4: "manual"}
 
@@ -143,9 +147,10 @@ def parse_footer(buf):
 
 
 def walk_records(area, header):
-    """Yield parsed records; return (samples, triggers, truncated_tail_bytes)."""
+    """Parse records; return (samples, triggers, timestates, truncated_bytes)."""
     samples = []
     triggers = []
+    timestates = []
     sample_sz = header["sample_record_size"]
     trig_sz = header["trigger_record_size"] or TRIGGER_RECORD_SIZE
     n = len(area)
@@ -174,11 +179,21 @@ def walk_records(area, header):
             value = struct.unpack_from("<f", area, pos + 12)[0]
             triggers.append((t_us, seq, source, value))
             pos += trig_sz
+        elif rtype == REC_TIMESTATE:
+            if pos + TIMESTATE_RECORD_SIZE > n:
+                truncated = n - pos
+                break
+            state = area[pos + 1]
+            source = area[pos + 2]
+            t_us = struct.unpack_from("<q", area, pos + 4)[0]
+            est_err_us = struct.unpack_from("<q", area, pos + 12)[0]
+            timestates.append((t_us, state, source, est_err_us))
+            pos += TIMESTATE_RECORD_SIZE
         else:
             raise FormatError(
                 "unknown record type %d at record-area offset %d "
                 "(stream corrupt or misaligned)" % (rtype, pos))
-    return samples, triggers, truncated
+    return samples, triggers, timestates, truncated
 
 
 def find_gaps(samples, row_rate_hz):
@@ -238,7 +253,7 @@ def convert(path, out, allow_gaps):
         warnings.append("no valid footer (power loss / truncation): record-area "
                         "CRC and overrun count cannot be checked")
 
-    samples, triggers, truncated = walk_records(area, header)
+    samples, triggers, timestates, truncated = walk_records(area, header)
     if truncated:
         warnings.append("record area truncated: %d trailing byte(s) are a "
                         "partial record and were skipped" % truncated)
@@ -258,17 +273,22 @@ def convert(path, out, allow_gaps):
         writer.writerow(row)
 
     # --- quality report (to stderr) ---
-    src = TIME_SOURCE_NAMES.get(header["time_source"], str(header["time_source"]))
+    state = STATE_NAMES.get(header["time_source"], str(header["time_source"]))
     sys.stderr.write(
-        "converted %d sample record(s), %d trigger(s); role=%d rate=%dHz "
-        "channels=%d timebase=%s est_err=%dus node=%s\n" %
-        (len(samples), len(triggers), header["role"], header["row_rate_hz"],
-         header["channel_count"], src, header["est_time_error_us"],
-         header["node_id"]))
+        "converted %d sample record(s), %d trigger(s), %d time-state(s); "
+        "role=%d rate=%dHz channels=%d timebase=%s est_err=%dus node=%s\n" %
+        (len(samples), len(triggers), len(timestates), header["role"],
+         header["row_rate_hz"], header["channel_count"], state,
+         header["est_time_error_us"], header["node_id"]))
     for t_us, _seq, source, value in triggers:
         sys.stderr.write("  trigger: source=%s t=%ss value=%g\n" %
                          (TRIGGER_SOURCE_NAMES.get(source, str(source)),
                           fmt_time(t_us), value))
+    for t_us, st, source, est_err_us in timestates:
+        sys.stderr.write("  time-state: state=%s source=%s t=%ss est_err=%dus\n" %
+                         (STATE_NAMES.get(st, str(st)),
+                          SOURCE_NAMES.get(source, str(source)),
+                          fmt_time(t_us), est_err_us))
 
     overruns = footer["overrun_count"] if footer is not None else None
     if overruns:

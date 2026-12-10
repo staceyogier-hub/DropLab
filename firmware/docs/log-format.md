@@ -64,7 +64,7 @@ makes pre-allocation tidy. `kHeaderSize = 512`.
 | 12  | 2  | u16 | role | `ADIS_ROLE_*` (STRUCT 1, CANOPY 2, EXTRACT 3, TENSION 4) |
 | 14  | 2  | u16 | channel_count | number of float channels per sample record |
 | 16  | 4  | u32 | row_rate_hz | nominal sample rate (Hz) |
-| 20  | 1  | u8  | time_source | `TimeSync::Source` (None 0, Rtc 1, Beacon 2, Pps 3) |
+| 20  | 1  | u8  | time_source | `Timebase::State` at capture start (Unlocked 0, Beacon 1, Gnss 2, Holdover 3) |
 | 21  | 1  | u8  | flags | bit 0 = calibration-in-use; others reserved 0 |
 | 22  | 2  | u16 | sample_record_size | `12 + 4*channel_count` |
 | 24  | 2  | u16 | trigger_record_size | `16` |
@@ -101,6 +101,7 @@ type**, so a reader identifies a record and its length without any other state:
 
 - type `1` = sample → `sample_record_size` bytes (from the header)
 - type `2` = trigger → `trigger_record_size` bytes (= 16)
+- type `3` = time-state → 24 bytes
 
 ### Sample record — `12 + 4*channel_count` bytes
 
@@ -124,6 +125,21 @@ flushed pre-trigger history, so its position marks the trigger instant.
 | 2 | 2 | u16 | seq | sample sequence at the trigger |
 | 4 | 8 | i64 | t_us | trigger time, UTC microseconds |
 | 12| 4 | f32 | value | crossing value (g or kN); 0 for radio/manual |
+
+### Time-state record — 24 bytes
+
+Written whenever the disciplined timebase's state or estimated error changes
+(Rule 6), so the timebase history is recoverable from the file alone.
+
+| Offset | Size | Type | Field | Notes |
+|-------:|-----:|------|-------|-------|
+| 0 | 1 | u8  | type | `3` |
+| 1 | 1 | u8  | state | `Timebase::State` (Unlocked 0, Beacon 1, Gnss 2, Holdover 3) |
+| 2 | 1 | u8  | source | disciplining source (None 0, Rtc 1, Beacon 2, Pps 3) |
+| 3 | 1 | —   | reserved | zero |
+| 4 | 8 | i64 | t_us | time of the change, UTC microseconds |
+| 12| 8 | i64 | est_err_us | estimated timebase error at the change, microseconds |
+| 20| 4 | —   | reserved | zero |
 
 ---
 
@@ -169,7 +185,8 @@ Check value: `CRC32("123456789") = 0xCBF43926`.
 - Walks records by type; emits the DropLab CSV schema
   `node_id,t_s,ax_g,ay_g,az_g,roll_deg,pitch_deg,yaw_deg,alt_m,vz_mps,tension_kN`.
   A TENSION file produces **one row per channel** (Rule 5); a motion file
-  produces one row per sample.
+  produces one row per sample. Trigger and time-state records are reported on
+  stderr, not emitted as CSV rows.
 - If a footer is present, verifies `record_area_crc32`; a mismatch is **fatal**
   (a corrupted byte is detected).
 - Reports the footer `overrun_count` and any **timestamp gaps** (sample spacing

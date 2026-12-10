@@ -29,7 +29,7 @@
 #include "core/log_format.h"
 #include "core/log_writer.h"
 #include "core/scheduler.h"
-#include "core/time_sync.h"
+#include "core/timebase.h"
 #include "hal/hal.h"
 
 namespace adis {
@@ -38,7 +38,7 @@ class Sampler : public ISampleSink {
  public:
   struct Inputs {
     hal::IMonotonicClock* clock = nullptr;
-    TimeSync* time = nullptr;
+    Timebase* time = nullptr;
     hal::IHighGAccel* highg = nullptr;
     hal::IImu* imu = nullptr;
     hal::IBaro* baro = nullptr;

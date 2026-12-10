@@ -124,6 +124,21 @@ std::size_t serialiseTrigger(std::int64_t t_us, std::uint8_t source,
   return kTriggerRecordSize;
 }
 
+std::size_t serialiseTimeState(std::int64_t t_us, std::uint8_t state,
+                               std::uint8_t source, std::int64_t est_err_us,
+                               std::uint8_t* out, std::size_t out_cap) {
+  if (out_cap < kTimeStateRecordSize) return 0;
+  std::memset(out, 0, kTimeStateRecordSize);
+  out[0] = static_cast<std::uint8_t>(RecordType::TimeState);
+  out[1] = state;
+  out[2] = source;
+  // out[3] reserved
+  putI64(out + 4, t_us);
+  putI64(out + 12, est_err_us);
+  // out[20..24] reserved
+  return kTimeStateRecordSize;
+}
+
 std::size_t serialiseFooter(const FooterInfo& f, std::uint8_t* out,
                             std::size_t out_cap) {
   if (out_cap < kFooterSize) return 0;

@@ -27,7 +27,9 @@ GEN_SRC = os.path.join(ROOT, "tools", "make_capture.cpp")
 
 HEADER_SIZE = 512
 FOOTER_SIZE = 48
+TIMESTATE_SIZE = 24               # one leading time-state record (Rule 6)
 SAMPLE_SIZE = 12 + 4 * 5          # 5-channel TENSION capture
+REC_START = HEADER_SIZE + TIMESTATE_SIZE  # first sample record offset
 CHANNEL_NAMES = ["SLING-L1", "SLING-L2", "SLING-L3", "SLING-L4", "SLING-APEX"]
 
 _fails = 0
@@ -160,7 +162,7 @@ def main():
     # --- 3. a corrupted byte is detected (record-area CRC) --------------------
     print("\n[3] a corrupted byte is detected")
     corrupt = bytearray(full)
-    corrupt[HEADER_SIZE + 13] ^= 0x01           # flip a bit in the first record
+    corrupt[REC_START + 13] ^= 0x01             # flip a bit in the first sample
     corrupt_path = os.path.join(workdir, "corrupt.bin")
     with open(corrupt_path, "wb") as f:
         f.write(corrupt)
@@ -177,7 +179,7 @@ def main():
     # Start from the footer-less file (so CRC does not pre-empt gap detection)
     # and drop one early sample to open a 2x spacing gap.
     nofoot = bytearray(full[:-FOOTER_SIZE])
-    cut = HEADER_SIZE + 10 * SAMPLE_SIZE        # sample index 10 (before trigger)
+    cut = REC_START + 10 * SAMPLE_SIZE          # sample index 10 (before trigger)
     del nofoot[cut:cut + SAMPLE_SIZE]
     gap_path = os.path.join(workdir, "gap.bin")
     with open(gap_path, "wb") as f:

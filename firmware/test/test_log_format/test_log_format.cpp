@@ -116,6 +116,9 @@ static std::vector<std::uint8_t> buildCapture(std::uint16_t channels,
   std::strncpy(h.channel_names[1], "SLING-L2", kNameLen);
   w.begin(h, /*preallocate=*/4096);
 
+  // Leading time-state record (Rule 6): GNSS (2), PPS source (3), 42 us.
+  w.writeTimeState(999950, /*state=*/2, /*source=*/3, /*est_err_us=*/42);
+
   const float v0[2] = {1.5f, -2.25f};
   const float v1[2] = {3.125f, 0.0f};
   const float v2[2] = {-7.0f, 42.5f};
@@ -134,10 +137,10 @@ static std::vector<std::uint8_t> buildCapture(std::uint16_t channels,
 void test_writer_file_roundtrip_bit_exact() {
   const std::vector<std::uint8_t> bytes = buildCapture(2, /*overruns=*/7);
 
-  // Minimum size: header + 3 samples + 1 trigger + footer.
+  // Size: header + 1 time-state + 3 samples + 1 trigger + footer.
   const std::size_t sample_sz = sampleRecordSize(2);
-  TEST_ASSERT_EQUAL_UINT32(kHeaderSize + 3 * sample_sz + kTriggerRecordSize +
-                               kFooterSize,
+  TEST_ASSERT_EQUAL_UINT32(kHeaderSize + kTimeStateRecordSize + 3 * sample_sz +
+                               kTriggerRecordSize + kFooterSize,
                            bytes.size());
 
   // Header parses with a valid CRC.
@@ -152,7 +155,17 @@ void test_writer_file_roundtrip_bit_exact() {
   const std::size_t rec_begin = kHeaderSize;
   const std::size_t rec_end = bytes.size() - kFooterSize;
   std::size_t off = rec_begin;
-  int samples = 0, triggers = 0;
+  int samples = 0, triggers = 0, timestates = 0;
+
+  // time-state record (first)
+  TEST_ASSERT_EQUAL_UINT8(static_cast<std::uint8_t>(RecordType::TimeState),
+                          bytes[off]);
+  TEST_ASSERT_EQUAL_UINT8(2, bytes[off + 1]);  // state = Gnss
+  TEST_ASSERT_EQUAL_UINT8(3, bytes[off + 2]);  // source = Pps
+  TEST_ASSERT_EQUAL_INT64(999950, rdI64(&bytes[off + 4]));
+  TEST_ASSERT_EQUAL_INT64(42, rdI64(&bytes[off + 12]));  // est_err_us
+  off += kTimeStateRecordSize;
+  ++timestates;
 
   // sample 0
   TEST_ASSERT_EQUAL_UINT8(static_cast<std::uint8_t>(RecordType::Sample),
@@ -189,6 +202,7 @@ void test_writer_file_roundtrip_bit_exact() {
   TEST_ASSERT_EQUAL_UINT32(rec_end, off);
   TEST_ASSERT_EQUAL_INT(3, samples);
   TEST_ASSERT_EQUAL_INT(1, triggers);
+  TEST_ASSERT_EQUAL_INT(1, timestates);
 
   // Footer: magic, counts, and the record-area CRC-32 over [rec_begin,rec_end).
   const std::uint8_t* f = &bytes[rec_end];
@@ -219,17 +233,19 @@ void test_corrupted_record_byte_detected() {
 
 void test_truncated_file_still_readable() {
   std::vector<std::uint8_t> bytes = buildCapture(2, 0);
-  // Drop the footer and the last sample (simulate power loss mid-stream).
-  bytes.resize(kHeaderSize + sampleRecordSize(2));  // header + 1 sample only
+  // Drop the footer and everything after the first sample (power loss mid-stream).
+  const std::size_t keep = kHeaderSize + kTimeStateRecordSize + sampleRecordSize(2);
+  bytes.resize(keep);  // header + time-state + 1 sample only
 
   HeaderInfo h;
   bool crc_ok = false;
   TEST_ASSERT_TRUE(parseHeader(bytes.data(), bytes.size(), h, crc_ok));
   TEST_ASSERT_TRUE(crc_ok);  // header CRC is self-contained, survives truncation
-  // The one surviving sample record is intact and reads back.
+  // The surviving sample record (after the time-state) is intact and reads back.
+  const std::size_t s0 = kHeaderSize + kTimeStateRecordSize;
   TEST_ASSERT_EQUAL_UINT8(static_cast<std::uint8_t>(RecordType::Sample),
-                          bytes[kHeaderSize]);
-  TEST_ASSERT_EQUAL_INT64(1000000, rdI64(&bytes[kHeaderSize + 4]));
+                          bytes[s0]);
+  TEST_ASSERT_EQUAL_INT64(1000000, rdI64(&bytes[s0 + 4]));
 }
 
 int main(int, char**) {

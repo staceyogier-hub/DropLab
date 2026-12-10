@@ -32,6 +32,9 @@ class LogWriter {
                    std::uint8_t flags);
   bool writeTrigger(std::int64_t t_us, std::uint8_t source, std::uint16_t seq,
                     float value);
+  // Persist a timebase state change (Rule 6): state + estimated error.
+  bool writeTimeState(std::int64_t t_us, std::uint8_t state, std::uint8_t source,
+                      std::int64_t est_err_us);
 
   bool flush();
 

@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
   h.role = 4;                                // ADIS_ROLE_TENSION
   h.channel_count = kChannels;
   h.row_rate_hz = kRateHz;
-  h.time_source = 3;                         // Pps (synthetic: perfect timebase)
+  h.time_source = 2;                         // Timebase::State::Gnss at start
   h.calibration_in_use = true;
   h.start_utc_us = kStartUs;
   h.est_time_error_us = 25;                  // 25 us, as a GNSS-PPS node might log
@@ -123,6 +123,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "writer.begin failed\n");
     return 2;
   }
+
+  // A time-state record at the start: GNSS-locked (state 2), PPS source (3),
+  // estimated error 25 us (Rule 6).
+  writer.writeTimeState(kStartUs, /*state=Gnss*/ 2, /*source=Pps*/ 3,
+                        /*est_err_us=*/ 25);
 
   // Expected-values sidecar: channel_count, sample_count, then per-sample
   // (t_us, float32 x channel_count).

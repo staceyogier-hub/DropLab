@@ -46,6 +46,17 @@ bool LogWriter::writeTrigger(std::int64_t t_us, std::uint8_t source,
   return true;
 }
 
+bool LogWriter::writeTimeState(std::int64_t t_us, std::uint8_t state,
+                               std::uint8_t source, std::int64_t est_err_us) {
+  if (!open_) return false;
+  std::uint8_t buf[logfmt::kTimeStateRecordSize];
+  const std::size_t n = logfmt::serialiseTimeState(t_us, state, source,
+                                                    est_err_us, buf, sizeof(buf));
+  if (n == 0 || !sink_.write(buf, n)) return false;
+  rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
+  return true;
+}
+
 bool LogWriter::flush() { return sink_.flush(); }
 
 bool LogWriter::finish(std::int64_t end_utc_us, std::uint64_t overrun_count) {

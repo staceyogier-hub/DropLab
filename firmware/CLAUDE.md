@@ -96,11 +96,18 @@ third-party warnings never mask ours.
 
 ### Build results (this session)
 All five images build with **zero warnings** at `-Wall -Wextra` on project code. The test gate
-(`make test`) is **32/32 Unity host tests passing** (ring buffer, pre-trigger window, sample
-scheduler, time sync, trigger engine, binary log format + CRC-32) **plus the host round-trip
-integration test** (`tools/test_roundtrip.py`): a file written by the firmware log code round-trips
-through `tools/adr2csv.py` bit-exact for values and exact to the microsecond for time, a truncated
-file is still readable, a corrupted byte is detected (fatal), and a timestamp gap is reported.
+(`make test`) is **31/31 Unity host tests passing** (ring buffer, pre-trigger window, sample
+scheduler, disciplined timebase, trigger engine, binary log format + CRC-32) **plus the host
+round-trip integration test** (`tools/test_roundtrip.py`): a file written by the firmware log code
+round-trips through `tools/adr2csv.py` bit-exact for values and exact to the microsecond for time, a
+truncated file is still readable, a corrupted byte is detected (fatal), and a timestamp gap is
+reported.
+
+Measured timebase worst-cases (simulated 30 ppm fast, 0.003 ppm/s drifting crystal): locked error
+**8.1 µs** (≪ 100 µs target); after PPS loss the reported error bound stays above the true error for
+the full 10 min (true 574 µs vs reported 3728 µs at 600 s, minimum margin 2 µs); a single 10 ms-off
+pulse is rejected with the fit unchanged; and across UNLOCKED→BEACON→GNSS→HOLDOVER→re-lock the worst
+backward step is **0 µs** (time never goes backwards).
 
 Flash is negligible (~50 KB of 8 MB). Teensy 4.1 RAM is two 512 KiB banks: RAM1 (DTCM, stack + fast
 vars) and RAM2 (OCRAM, where the acquisition buffers are placed via `DMAMEM`). Two buffers live in
@@ -133,7 +140,7 @@ firmware/
     platform.h       # DMAMEM/FASTRUN placement macros (no-ops on host)
     core/            # framework-free headers (host-testable)
       ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h
-      time_sync.h  triggers.h  log_format.h  log_writer.h
+      timebase.h  triggers.h  log_format.h  log_writer.h
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
     app/             # Teensy app headers: sampling/radio_protocol/serial_console/power
                      #   + teensy_clock.h (IMonotonicClock) + interval_scheduler.h (IntervalTimer)
@@ -141,11 +148,11 @@ firmware/
   src/
     main.cpp         # ADR entry (setup/loop); wires scheduler->sampler->ring->writer, empty for Sync Master
     syncmaster.cpp   # Sync Master entry; skeleton, empty for ADR roles
-    core/            # time_sync.cpp  triggers.cpp  log_format.cpp  log_writer.cpp  (host + Teensy)
+    core/            # timebase.cpp  triggers.cpp  log_format.cpp  log_writer.cpp  (host + Teensy)
     app/             # sampling.cpp  interval_scheduler.cpp  radio_protocol.cpp  serial_console.cpp  power.cpp
     drivers/         # concrete HAL drivers (Teensy): sd_log_sink.cpp (real, SdFat); sensors TBD
   test/              # Unity host suites: test_ring_buffer/ test_pretrigger/ test_scheduler/
-                     #   test_time_sync/ test_trigger/ test_log_format/
+                     #   test_timebase/ test_trigger/ test_log_format/
   tools/             # adr2csv.py (log -> DropLab CSV), make_capture.cpp (generator), test_roundtrip.py
   docs/              # log-format.md (authoritative binary log format v1)
 ```
@@ -161,9 +168,11 @@ from the role flag.
 
 ## What is real vs skeleton
 - **Real + host-tested (the core):** `core/` — SPSC ring buffer with overrun counting, pre-trigger
-  history window, sample scheduler (native `ManualSampleScheduler`), time-sync discipline, trigger
-  engine, and the versioned binary **log format + streaming `LogWriter`** with CRC-32 — plus the HAL
-  interfaces + fakes (`MemoryLogSink`). The host tools are real: `adr2csv.py` (binary → DropLab CSV),
+  history window, sample scheduler (native `ManualSampleScheduler`), the **disciplined `Timebase`**
+  (PPS/beacon least-squares fit with outlier rejection, holdover with growing error bound, and an
+  UNLOCKED/BEACON/GNSS/HOLDOVER state machine whose changes are logged — Rule 6), trigger engine, and
+  the versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger and
+  time-state records) — plus the HAL interfaces + fakes (`MemoryLogSink`). The host tools are real: `adr2csv.py` (binary → DropLab CSV),
   `make_capture.cpp` (generator using the real log code) and `test_roundtrip.py`. The `SdLogSink`
   driver is verified against SdFat 2.3.1 sources (incl. `FsFile::preAllocate` for Rule 7).
 - **Compile-clean skeletons (no invented behaviour):** `app/sampling` is wired to the scheduler, ring,
@@ -199,7 +208,10 @@ from the role flag.
 11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
     sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;
     confirm it matches what the DropLab analyser expects once the reference is restored.
-12. **Timebase plumbing** — how the DS3231 is set and how the Sync Master beacon carries UTC.
+12. **Timebase plumbing** — the disciplined estimator + state machine is built and host-tested
+    (`core/timebase.h`); still open is the driver plumbing that feeds it: the PPS-edge capture ISR,
+    how the DS3231 is set, how the Sync Master beacon carries UTC, and confirming the fixed radio
+    latency constant (`kBeaconRadioLatencyS`).
 
 ## Definition of done (each feature)
 Interfaces model the hardware; framework-free logic has host unit tests; `pio test -e native` is
