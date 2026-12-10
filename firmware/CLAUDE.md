@@ -1,0 +1,189 @@
+# CLAUDE.md — ADIS ADR Firmware (Teensy 4.1)
+
+## What this is
+Firmware for the **ADIS Airdrop Data Recorder (ADR)** node and its **Sync Master**. Each ADR is a
+Teensy 4.1 carrier that samples motion / load sensors through an airdrop or external-lift event,
+timestamps every sample on a common UTC timebase, and logs a compact binary stream to SD. A host
+converter turns that stream into the exact **DropLab** CSV schema for analysis. The Sync Master and
+the ADRs talk over a 915 MHz LoRa **control** link only (arm / trigger / sync / ping).
+
+It lives in `firmware/` as a self-contained PlatformIO project, separate from the DropLab analyser
+at the repo root (which keeps its own `CLAUDE.md`).
+
+> **Reconstruction note.** The original reference sketch (`ADR_Firmware/`, `SyncMaster/`) and the
+> authoritative `ADR_carrier_connections.csv` were lost when a previous cloud container was replaced,
+> and have not been re-provided. This project is therefore built to the written hardware spec, not
+> ported from the reference sketch — there is no reference code in the repo to "convert" or to fix
+> for compilation. Everything derived from the spec text (the pin map in `include/board_pins.h`, the
+> control-packet shape) is marked and must be reconciled against those files once restored (see
+> **Open questions**). Nothing hardware-specific is invented (Rule 11).
+
+## Hard rules (do not violate)
+1. **No network code of any kind.** No Wi-Fi, Bluetooth, Ethernet, USB networking or cloud calls.
+   The only radio is the 915 MHz LoRa link, used for **arm, trigger, sync and ping** packets.
+   **Never transmit sensor data over it.**
+2. **Hardware-timed sampling.** Sample cadence comes from `IntervalTimer` and sensor DRDY
+   interrupts — never from `loop()` / `delay()`.
+3. **Nothing slow in the sampling path.** No heap, no `String`, no blocking SD writes in the sample
+   path. Samples go into a fixed ring buffer drained by a lower-priority task.
+4. **Never drop samples silently.** Count overruns and write the count into the log file.
+5. **Binary log on node + host converter** to the exact DropLab CSV schema. A TENSION node emits
+   **one `node_id` per channel** (e.g. `SLING-L1`..`SLING-L4`, `SLING-APEX`).
+6. **UTC-seconds-as-double timebase**, disciplined in priority order **GNSS PPS > Sync Master
+   beacon > DS3231 free-run**. Record the source and the estimated error in the file header.
+7. **Triggers**: `TRIG_G_THRESHOLD`, `TRIG_KN_THRESHOLD`, radio, and manual mark, each with
+   `PRETRIGGER_S` of history retained. Record every trigger's source and time.
+8. **Config split.** Build-time tunables in `config.h`. Per-unit calibration constants live in a
+   text file on the SD card keyed by node ID, never compiled in — one image serves every unit of a
+   role.
+9. **HAL behind interfaces.** All logic compiles and runs in the PlatformIO `native` env with fake
+   sensors, and every module is host-unit-tested.
+10. **The shared sync packet layout in `SyncMaster.ino` is fixed.** Do not change it without
+    changing both ends.
+11. **Do not invent sensor register values or library calls.** If unsure of a register, a mode bit
+    or a library API, read the library source in `.pio/libdeps/` or ask for the datasheet page. Mark
+    anything unverified with a comment starting `UNVERIFIED` and list all such items in the summary.
+12. **Report honestly.** When a step is finished, report what was built, the exact commands run,
+    their output, and what could not be verified. Never describe a build or test as passing unless
+    it was actually run in this session.
+
+## Hardware (ADR carrier, Teensy 4.1)
+**All signals are 3.3 V. The Teensy 4.1 is NOT 5 V tolerant.**
+
+| Device | Role | Bus | Pins |
+|--------|------|-----|------|
+| ADXL375 | high-g accelerometer | SPI | CS 10 |
+| ISM330DHCX | IMU (accel + gyro), swappable | SPI | CS 9 |
+| BMP390 | barometric altitude | I2C (`Wire`) | SDA 18 / SCL 19 |
+| NEO-M9N | GNSS + 1PPS | UART (`Serial1`) | RX 0 / TX 1 @ 38400, PPS pin 5 |
+| RFM95W | 915 MHz LoRa (control only) | SPI | CS 38 / INT 37 / RST 36 |
+| DS3231 | RTC (timebase fallback) | I2C (`Wire`) | SDA 18 / SCL 19 |
+| ADS1220 | load-link ADC | SPI mode 1 | CS 14 / DRDY 15 (+ CS 16/17/20/21) |
+| LED | status | GPIO | pin 2 |
+| Battery sense | 2:1 divider, 1S2P 18650 | ADC | A8 / pin 22 |
+| SD card | binary log | SDIO | built-in socket (SdFat `SdioConfig(FIFO_SDIO)`) |
+
+ADS1220 load link: SPI mode 1, turbo, 2000 SPS, PGA 128, ratiometric with REF on REFP0/REFN0, bridge
+on AIN0/AIN1. The shared SPI bus (SCK 13 / MOSI 11 / MISO 12) is used by every SPI device, so drivers
+must set the SPI mode per transaction. Authoritative pin source is `ADR_carrier_connections.csv`;
+until restored, `include/board_pins.h` holds the spec values and must be reconciled against it.
+
+## Node roles (one firmware image per role, chosen by a build flag)
+The role is selected by `-D ADIS_ROLE=ADIS_ROLE_*` per PlatformIO env — never by editing `config.h`.
+
+| Role | Sample rate | Sensors | Env |
+|------|-------------|---------|-----|
+| `STRUCT` (platform/load corners, load centre-top) | 500 Hz | high-g, IMU, baro | `adr_struct` |
+| `CANOPY` (mains) | 2000 Hz | high-g, IMU, baro, 1 load link | `adr_canopy` |
+| `EXTRACT` (extraction parachute) | 2000 Hz | high-g, IMU, baro, 1 load link | `adr_extract` |
+| `TENSION` (up to 5 load links) | 2000 Hz | ADS1220 ×≤5 (CS 14/16/17/20/21) | `adr_tension` |
+| Sync Master (beacon / arm / trigger TX) | — | — | `syncmaster` |
+
+## Build & test
+PlatformIO (`pip install platformio`; installed in this session at 6.2.0). External libraries are
+pinned to exact versions in `platformio.ini` (currently `greiman/SdFat@2.3.1`; sensor/radio libs are
+added and pinned as each driver is implemented against its datasheet — Rule 11).
+
+Via the Makefile:
+- `make build-all` — build all five firmware images (`pio run`).
+- `make test` — run host unit tests (`pio test -e native`).
+- `make size` — build and print flash/RAM usage per image.
+- `make clean` — remove build artefacts.
+
+Or directly: `pio run -e adr_canopy`, `pio run -e adr_canopy -t upload` (hardware only),
+`pio test -e native`. `-Wall -Wextra` apply to project `src/` only (`build_src_flags`), so
+third-party warnings never mask ours.
+
+### Build results (this session)
+All five images build with **zero warnings** at `-Wall -Wextra` on project code, and `pio test -e
+native` runs **24/24 passing** (ring buffer, time sync, trigger engine, log framing).
+
+Flash is negligible (~50 KB of 8 MB). Teensy 4.1 RAM is two 512 KiB banks: RAM1 (DTCM, stack + fast
+vars) and RAM2 (OCRAM, where the pre-trigger ring buffer is placed via `DMAMEM`).
+
+| Env | RAM2 used | RAM2 free | Ring buffer | RAM1 free (stack) |
+|-----|-----------|-----------|-------------|-------------------|
+| adr_struct (500 Hz) | 96,512 | 427,776 (81.6%) | 1,501 × 56 B = 84,056 B | 451,232 (86.1%) |
+| adr_canopy (2000 Hz) | 348,512 | 175,776 (**33.5%**) | 6,001 × 56 B = 336,056 B | 451,232 (86.1%) |
+| adr_extract (2000 Hz) | 348,512 | 175,776 (**33.5%**) | 6,001 × 56 B = 336,056 B | 451,232 (86.1%) |
+| adr_tension (2000 Hz) | 204,512 | 319,776 (61.0%) | 6,001 × 32 B = 192,032 B | 451,232 (86.1%) |
+| syncmaster | 12,416 | 511,872 (97.6%) | none | 484,192 (92.4%) |
+
+**Pre-trigger ring buffer, 2000 Hz roles:** sized `rate × (PRETRIGGER_S + drain-slack)` =
+`2000 × (2.0 + 1.0)` = 6000 samples. The worst case (canopy/extract, 56-byte MotionSample) leaves
+**33.5 % of RAM2 free** (175,776 B) and ~86 % of RAM1 free — comfortably above the 30 % target. The
+tension role leaves 61 %. Pre-trigger and drain-slack seconds are tunables in `config.h`.
+
+## Folder layout
+```
+firmware/
+  platformio.ini     # envs: native + adr_struct/adr_canopy/adr_extract/adr_tension/syncmaster
+  Makefile           # build-all / test / size / clean
+  CLAUDE.md  README.md  .gitignore
+  include/
+    config.h         # build-time tunables; compile-time role -> rate + sensor set + ring capacity
+    board_pins.h     # authoritative pin map (from the carrier connection list)
+    platform.h       # DMAMEM/FASTRUN placement macros (no-ops on host)
+    core/            # framework-free headers (host-testable)
+      ring_buffer.h  sample_record.h  time_sync.h  triggers.h  logging.h
+    hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
+    app/             # Teensy application module headers: sampling/radio_protocol/serial_console/power
+    sim/             # header-only HAL fakes for the native env
+  src/
+    main.cpp         # ADR entry (setup/loop); skeleton wiring, empty for the Sync Master role
+    syncmaster.cpp   # Sync Master entry; skeleton, empty for ADR roles
+    core/            # time_sync.cpp  triggers.cpp  logging.cpp  (compiled on host + Teensy)
+    app/             # sampling.cpp  radio_protocol.cpp  serial_console.cpp  power.cpp  (Teensy)
+    drivers/         # concrete HAL drivers (Teensy): sd_log_sink.cpp (real, SdFat); sensors TBD
+  test/              # Unity host suites: test_ring_buffer/ test_time_sync/ test_trigger/ test_log_record/
+  tools/             # host binary-log -> DropLab CSV converter (to be written)
+```
+`core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
+`app/` and `drivers/` are Teensy-only. The sample type and ring capacity are chosen at compile time
+from the role flag.
+
+## DropLab CSV schema (the host converter's output target)
+`node_id, t_s, ax_g, ay_g, az_g, roll_deg, pitch_deg, yaw_deg, alt_m, vz_mps, tension_kN`
+- `t_s` on the common synchronised timebase; `vz` negative for descent; `tension_kN` blank for
+  non-load-link nodes. The node logs raw sensor values; the converter derives `roll/pitch/yaw` and
+  `vz` (fusion stays off the node — to be confirmed).
+
+## What is real vs skeleton
+- **Real + host-tested:** `core/` (ring buffer with overrun counting, time-sync discipline, trigger
+  engine, binary log framing + CRC16), the HAL interfaces + fakes, and the `SdLogSink` driver
+  (verified against SdFat 2.3.1 sources).
+- **Compile-clean skeletons (no invented behaviour):** `app/sampling` (reads through the HAL, but the
+  ISR cadence is not wired), `app/serial_console`, `app/power`, `app/radio_protocol`, and the
+  `main.cpp` / `syncmaster.cpp` entry points. Sensor drivers (ADXL375, ISM330DHCX, BMP390, NEO-M9N,
+  RFM95W, DS3231, ADS1220, battery, LED) are not written.
+
+## UNVERIFIED items (carry forward until confirmed)
+- `hal::ControlPacket` + `app/radio_protocol` use a **placeholder** wire layout. The real control/sync
+  packet layout is fixed in `SyncMaster.ino` (Rule 10) and is not in the repo; it must replace the
+  placeholder byte-for-byte, both ends together.
+- `include/board_pins.h` is from the written spec, not `ADR_carrier_connections.csv`. DRDY pins for
+  ADS1220 CS 16/17/20/21 are not specified (only DRDY 15, for CS 14).
+
+## Open questions (resolve before writing drivers / freezing the log format)
+1. **Restore the reference files** — `ADR_Firmware/`, `SyncMaster/`, `ADR_carrier_connections.csv`.
+2. **Sync packet layout** — field order, sizes, endianness, any CRC/nonce in `SyncMaster.ino`.
+3. **ADS1220 multi-channel** — DRDY handling for CS 16/17/20/21; how 5 load links are serviced at
+   2000 SPS each on one SPI bus.
+4. **GNSS velocity convention** — NEO-M9N UBX `velD` sign vs "vz negative for descent".
+5. **Attitude** — confirm roll/pitch/yaw are derived on the host converter, not fused on the node.
+6. **Sensor libraries** — which libraries for ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W (each to
+   be pinned, not guessed). `SdFat@2.3.1` is chosen for SD.
+7. **LoRa direction** — does an ADR ever transmit (ping/ack), or only receive arm/trigger/sync?
+8. **Pre/post-trigger windows** — confirm `PRETRIGGER_S`, post-trigger duration, and the ring sizing
+   (currently 2.0 s + 1.0 s slack).
+9. **node_id naming & SD calibration file** — exact node-id strings and the calibration file format.
+10. **Log file naming / rotation** and tail recovery after power loss on impact.
+11. **Binary record format v1** — field set / packing / endianness in `sample_record.h` /
+    `logging.h`.
+12. **Timebase plumbing** — how the DS3231 is set and how the Sync Master beacon carries UTC.
+
+## Definition of done (each feature)
+Interfaces model the hardware; framework-free logic has host unit tests; `pio test -e native` is
+green; every image builds with no warnings at `-Wall -Wextra` on project code; no network code; no
+heap / `String` / blocking SD in the sampling path; all `UNVERIFIED` items listed; Australian English
+in prose.
