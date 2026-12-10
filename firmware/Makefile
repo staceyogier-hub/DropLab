@@ -1,21 +1,42 @@
 # ADIS ADR firmware — convenience targets
 #
 #   make build-all   build all five Teensy firmware images
-#   make test        run host unit tests (native env)
+#   make test        run host unit tests AND the host round-trip integration test
+#   make test-unit   run host Unity unit tests only (native env)
+#   make roundtrip   build the capture generator and run the adr2csv round-trip
+#   make demo        produce a sample 5 s / 5-channel TENSION CSV (demo/)
 #   make size        build and print flash/RAM usage per firmware image
 #   make clean       remove build artefacts
 #
-# Requires PlatformIO Core on PATH (`pip install platformio`).
+# Requires PlatformIO Core and a host C++17 compiler on PATH.
 
 PIO ?= pio
+PY  ?= python3
+CXX ?= g++
+DEMO_DIR ?= demo
 
-.PHONY: build-all test size clean
+.PHONY: build-all test test-unit roundtrip demo size clean
 
 build-all:
 	$(PIO) run
 
-test:
+# The full test gate: Unity host suites plus the firmware->adr2csv round-trip.
+test: test-unit roundtrip
+
+test-unit:
 	$(PIO) test -e native
+
+roundtrip:
+	$(PY) tools/test_roundtrip.py
+
+# Build the generator against the real firmware log code and emit a demo CSV.
+demo:
+	@mkdir -p $(DEMO_DIR)
+	$(CXX) -std=gnu++17 -O2 -Iinclude src/core/log_format.cpp src/core/log_writer.cpp \
+	    tools/make_capture.cpp -o $(DEMO_DIR)/make_capture
+	$(DEMO_DIR)/make_capture $(DEMO_DIR)/tension_demo.bin $(DEMO_DIR)/tension_demo.expected
+	$(PY) tools/adr2csv.py $(DEMO_DIR)/tension_demo.bin -o $(DEMO_DIR)/tension_demo.csv
+	@echo "wrote $(DEMO_DIR)/tension_demo.csv"
 
 # Build everything and surface just the per-environment size lines.
 size:
@@ -24,3 +45,4 @@ size:
 clean:
 	$(PIO) run --target clean
 	-$(PIO) test -e native --target clean
+	-rm -rf $(DEMO_DIR)

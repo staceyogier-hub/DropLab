@@ -1,0 +1,68 @@
+// ADIS ADR firmware — core/log_writer.cpp
+#include "core/log_writer.h"
+
+namespace adis {
+
+bool LogWriter::begin(const logfmt::HeaderInfo& h,
+                      std::uint64_t preallocate_bytes) {
+  if (preallocate_bytes > 0 && !sink_.preallocate(preallocate_bytes)) {
+    // Pre-allocation is best-effort; a sink that cannot pre-allocate still logs.
+  }
+  std::uint8_t buf[logfmt::kHeaderSize];
+  const std::size_t n = logfmt::serialiseHeader(h, buf, sizeof(buf));
+  if (n != logfmt::kHeaderSize) return false;
+  if (!sink_.write(buf, n)) return false;
+  channel_count_ = h.channel_count;
+  rec_crc_ = logfmt::crc32_init();
+  sample_count_ = 0;
+  trigger_count_ = 0;
+  open_ = true;
+  return sink_.flush();
+}
+
+bool LogWriter::writeSample(std::int64_t t_us, const float* channels,
+                            std::uint16_t channel_count, std::uint16_t seq,
+                            std::uint8_t flags) {
+  if (!open_) return false;
+  std::uint8_t buf[logfmt::sampleRecordSize(logfmt::kMaxChannels)];
+  const std::size_t n =
+      logfmt::serialiseSample(t_us, channels, channel_count, seq, flags, buf,
+                              sizeof(buf));
+  if (n == 0 || !sink_.write(buf, n)) return false;
+  rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
+  ++sample_count_;
+  return true;
+}
+
+bool LogWriter::writeTrigger(std::int64_t t_us, std::uint8_t source,
+                             std::uint16_t seq, float value) {
+  if (!open_) return false;
+  std::uint8_t buf[logfmt::kTriggerRecordSize];
+  const std::size_t n =
+      logfmt::serialiseTrigger(t_us, source, seq, value, buf, sizeof(buf));
+  if (n == 0 || !sink_.write(buf, n)) return false;
+  rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
+  ++trigger_count_;
+  return true;
+}
+
+bool LogWriter::flush() { return sink_.flush(); }
+
+bool LogWriter::finish(std::int64_t end_utc_us, std::uint64_t overrun_count) {
+  if (!open_) return false;
+  logfmt::FooterInfo f;
+  f.sample_count = sample_count_;
+  f.overrun_count = overrun_count;
+  f.trigger_count = trigger_count_;
+  f.end_utc_us = end_utc_us;
+  f.record_area_crc32 = logfmt::crc32_final(rec_crc_);
+  std::uint8_t buf[logfmt::kFooterSize];
+  const std::size_t n = logfmt::serialiseFooter(f, buf, sizeof(buf));
+  if (n != logfmt::kFooterSize) return false;
+  const bool ok = sink_.write(buf, n) && sink_.flush();
+  sink_.close();
+  open_ = false;
+  return ok;
+}
+
+}  // namespace adis

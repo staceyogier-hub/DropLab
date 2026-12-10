@@ -1,26 +1,40 @@
 // ADIS ADR firmware — app/sampling.h
 //
-// Acquisition concern: owns the role-selected pre-trigger ring buffer, reads
-// the HAL sensors to build one sample, and drains queued samples to the log
-// sink as framed records. The sample type (MotionSample vs TensionSample) and
-// the ring capacity are chosen at compile time from config.h.
+// Acquisition concern. The Sampler is the sample scheduler's sink (Rule 2): on
+// each tick it reads the HAL sensors, builds one role-typed sample and pushes it
+// into the SPSC ring buffer from interrupt context (Rule 3 — no heap, no String,
+// no SD). The main loop drains the ring:
 //
-// SKELETON: sampleOnce() reads through the HAL interfaces (no invented register
-// access) and the drain path is real, but the IntervalTimer/DRDY wiring that
-// calls sampleOnce() at the sample rate lives in main.cpp and is not yet
-// connected to real drivers (see firmware/CLAUDE.md open questions).
+//   * before a trigger  -> drainToPretrigger(): samples roll through a fixed
+//     PRETRIGGER_S history window (core/pretrigger.h), oldest overwritten;
+//   * on a trigger       -> flushPretrigger(writer): the whole history window is
+//     written to the log in time order (Rule 7);
+//   * after a trigger    -> drainToWriter(writer): samples stream straight out.
+//
+// The ring only has to absorb SD write-latency bursts, so it is small; the
+// rolling history is the PreTrigger window. Overruns are counted in the ring and
+// written to the file footer, never hidden (Rule 4).
+//
+// The sample type (MotionSample vs TensionSample), the channel set and the
+// capacities are chosen at compile time from config.h. SKELETON: the Sampler
+// reads only through the HAL interfaces (no invented registers, Rule 11); the
+// concrete sensor drivers that back those interfaces are not yet written.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
+#include "config.h"
+#include "core/log_format.h"
+#include "core/log_writer.h"
+#include "core/scheduler.h"
 #include "core/time_sync.h"
 #include "hal/hal.h"
 
 namespace adis {
 
-class Sampler {
+class Sampler : public ISampleSink {
  public:
   struct Inputs {
     hal::IMonotonicClock* clock = nullptr;
@@ -33,25 +47,48 @@ class Sampler {
 
   explicit Sampler(const Inputs& in) : in_(in) {}
 
+  // Reset the ring/history and bring up the sensors. Returns false if any sensor
+  // fails to begin.
   bool begin();
 
-  // Read sensors at monotonic `tick`, build a sample, push to the ring.
-  // Returns false if the push overran (the sample is counted, never silently
-  // dropped — Rule 4). Intended to be called from the sampling ISR (Rule 2).
-  bool sampleOnce(std::uint64_t tick);
+  // Producer (sampling ISR, Rule 2/3): read sensors at monotonic `tick`, build a
+  // sample and push to the ring. A rejected push is counted as an overrun in the
+  // ring (Rule 4); the sample is never silently dropped.
+  void onSampleTick(std::uint64_t tick) override;
 
-  // Drain queued samples to the sink as framed records (consumer task, Rule 3).
-  // Returns the number of bytes written.
-  std::size_t drainToSink(hal::ILogSink& sink);
+  // Consumer (main loop, Rule 3). Drain the ring into the rolling pre-trigger
+  // history; returns the number of samples moved.
+  std::size_t drainToPretrigger();
 
-  // Write a Status record carrying the ring overrun count and high-water mark
-  // (Rule 4). Returns true on success.
-  bool writeStatus(hal::ILogSink& sink);
+  // On trigger: write the whole pre-trigger history to the log, oldest first
+  // (Rule 7). Returns the number of samples written. Clears the history.
+  std::size_t flushPretrigger(LogWriter& writer);
+
+  // After trigger: drain the ring straight to the log. Returns samples written.
+  std::size_t drainToWriter(LogWriter& writer);
+
+  // Fill a HeaderInfo's channel_count and channel_names for this role so the log
+  // file is self-describing for tools/adr2csv.py. node_id/calibration are left
+  // to the caller (they come from the SD calibration file, Rule 8).
+  void describeChannels(logfmt::HeaderInfo& h) const;
+
+  // Number of channel floats this role logs per sample (compile-time constant).
+  static constexpr std::uint16_t channelCount() {
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+    return config::kLoadChannels;  // one per active load link (Rule 5)
+#else
+    return 10;  // high-g xyz, imu xyz, gyro xyz, baro alt
+#endif
+  }
+  static const char* channelName(std::uint16_t index);
 
   std::uint32_t overruns() const;
   std::size_t ringCapacity() const;
   std::size_t ringStorageBytes() const;
   std::size_t ringHighWater() const;
+  std::size_t pretriggerCapacity() const;
+  std::size_t pretriggerSize() const;
+  std::size_t pretriggerStorageBytes() const;
 
  private:
   Inputs in_;

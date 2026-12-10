@@ -14,9 +14,9 @@ class IStatusLed {
   virtual void set(bool on) = 0;
 };
 
-// Binary log sink (SD via SdFat). The core framing (core/logging.h) produces
-// bytes; this writes them. Called from the drain task, never the sampling ISR
-// (Rule 3).
+// Binary log sink (SD via SdFat). The log writer (core/log_writer.h) produces
+// the framed byte stream; this writes it. Called from the drain task, never the
+// sampling ISR (Rule 3).
 class ILogSink {
  public:
   virtual ~ILogSink() = default;
@@ -24,6 +24,13 @@ class ILogSink {
   virtual bool write(const std::uint8_t* data, std::size_t len) = 0;
   virtual bool flush() = 0;
   virtual bool close() = 0;
+
+  // Pre-allocate the file to `bytes` on arm so a power loss leaves a readable,
+  // already-sized file (Rule 7 / power-loss safety). Default: not supported.
+  virtual bool preallocate(std::uint64_t bytes) {
+    (void)bytes;
+    return true;
+  }
 };
 
 }  // namespace hal

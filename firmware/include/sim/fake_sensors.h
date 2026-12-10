@@ -81,5 +81,37 @@ class FakeLoadAdc : public hal::ILoadAdc {
   bool began_ = false;
 };
 
+// In-memory log sink: collects everything the LogWriter emits so a test (or the
+// native capture generator) can inspect or dump the exact byte stream.
+class MemoryLogSink : public hal::ILogSink {
+ public:
+  bool begin() override {
+    open_ = true;
+    return true;
+  }
+  bool write(const std::uint8_t* data, std::size_t len) override {
+    if (!open_) return false;
+    bytes.insert(bytes.end(), data, data + len);
+    return true;
+  }
+  bool flush() override {
+    ++flushes;
+    return open_;
+  }
+  bool close() override {
+    open_ = false;
+    return true;
+  }
+  bool preallocate(std::uint64_t n) override {
+    preallocated = n;
+    return true;
+  }
+
+  std::vector<std::uint8_t> bytes;
+  std::uint64_t preallocated = 0;
+  int flushes = 0;
+  bool open_ = false;
+};
+
 }  // namespace sim
 }  // namespace adis

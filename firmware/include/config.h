@@ -95,20 +95,28 @@ constexpr const char* kRoleName = "SYNCMASTER";
 constexpr double kNominalTicksPerSecond = 1.0e6;
 
 // --- Trigger / pre-trigger (Rule 7). Defaults; per-unit values may override. -
-constexpr float kPretriggerSeconds = 2.0f;   // PRETRIGGER_S history retained
-constexpr float kDrainSlackSeconds = 1.0f;   // headroom for SD write-latency
+constexpr float kPretriggerSeconds = 2.0f;   // PRETRIGGER_S history window
+constexpr float kRingSeconds = 0.25f;        // ISR->main queue depth (drain slack)
 constexpr float kTrigGThresholdDefault = 3.0f;   // resultant g (INDICATIVE)
 constexpr float kTrigKnThresholdDefault = 0.0f;  // kN; 0 disables by default
 
-// Ring-buffer capacity (samples) = rate x (pre-trigger + drain slack). The
-// consumer drains continuously, so this only needs to cover the rolling
-// pre-trigger window plus write-latency headroom (see ring_buffer.h). For the
-// non-sampling Sync Master this is forced to a minimal, non-zero value.
+// The ISR->main ring only needs to cover SD write-latency bursts, so it is
+// small; the rolling pre-trigger HISTORY is held separately (see
+// core/pretrigger.h) and sized to PRETRIGGER_S. The Sync Master samples nothing,
+// so both are forced to a minimal, non-zero size.
 constexpr std::uint32_t kRingCapacity =
     kSampleRateHz > 0
-        ? static_cast<std::uint32_t>(
-              static_cast<float>(kSampleRateHz) *
-              (kPretriggerSeconds + kDrainSlackSeconds))
+        ? (static_cast<std::uint32_t>(static_cast<float>(kSampleRateHz) *
+                                      kRingSeconds) > 64u
+               ? static_cast<std::uint32_t>(static_cast<float>(kSampleRateHz) *
+                                            kRingSeconds)
+               : 64u)
+        : 16u;
+
+constexpr std::uint32_t kPretriggerCapacity =
+    kSampleRateHz > 0
+        ? static_cast<std::uint32_t>(static_cast<float>(kSampleRateHz) *
+                                     kPretriggerSeconds)
         : 16u;
 
 }  // namespace config

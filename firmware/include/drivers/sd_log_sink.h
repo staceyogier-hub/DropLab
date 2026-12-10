@@ -23,6 +23,7 @@ class SdLogSink : public hal::ILogSink {
   bool write(const std::uint8_t* data, std::size_t len) override;
   bool flush() override;
   bool close() override;
+  bool preallocate(std::uint64_t bytes) override;             // on arm (Rule 7)
 
  private:
   const char* path_;

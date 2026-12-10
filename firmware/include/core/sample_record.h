@@ -2,7 +2,7 @@
 //
 // Fixed-layout in-memory sample records that flow through the ring buffer from
 // the sampling path to the logger. These are the UNITS OF ACQUISITION; the
-// binary on-SD framing is defined separately in core/logging.h, and the host
+// binary on-SD format is defined separately in core/log_format.h, and the host
 // converter (tools/) turns the logged stream into the DropLab CSV schema:
 //   node_id,t_s,ax_g,ay_g,az_g,roll_deg,pitch_deg,yaw_deg,alt_m,vz_mps,tension_kN
 //

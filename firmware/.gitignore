@@ -7,3 +7,9 @@
 .vscode/
 .cache/
 *.swp
+
+# Generated host artefacts (capture generator + demo CSV)
+/demo/
+tools/make_capture
+*.bin
+*.expected

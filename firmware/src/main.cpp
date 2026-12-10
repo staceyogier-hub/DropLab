@@ -1,14 +1,18 @@
 // ADIS ADR firmware — src/main.cpp (ADR node entry point)
 //
-// SKELETON wiring. It instantiates the real modules (time sync, triggers,
-// sampler with its pre-trigger ring buffer, serial console, SD log sink) so the
-// image links and the ring buffer is allocated and measurable, but the sensor
-// HAL inputs are null until the concrete drivers are written (Rule 11), and the
-// IntervalTimer/DRDY sampling cadence is not yet connected. No behaviour is
-// invented here.
+// Wires the core together end to end: a hardware-timed IntervalTimer scheduler
+// (Rule 2) fires the Sampler from an ISR; the Sampler pushes into the SPSC ring
+// (Rule 3); the main loop drains the ring into the rolling pre-trigger history
+// and, on a trigger, flushes that history and streams live samples to the SD log
+// through the LogWriter (Rules 4/5/7), flushing ≈1 Hz so a power loss costs at
+// most ~1 s (Rule 7).
 //
-// The Sync Master build (ADIS_ROLE_SYNCMASTER) provides its own entry point in
-// syncmaster.cpp; this file is empty for that role.
+// SKELETON boundaries (no invented behaviour, Rule 11): the sensor HAL inputs are
+// null until the concrete drivers are written, so the Sampler logs empty samples;
+// the timebase is anchored with a placeholder until the GNSS/RTC drivers
+// discipline it; and only the manual-mark trigger path is wired (the g/kN
+// detectors need per-sample values the Sampler does not yet expose). The Sync
+// Master build (ADIS_ROLE_SYNCMASTER) has its own entry point in syncmaster.cpp.
 
 #include "config.h"
 
@@ -16,9 +20,16 @@
 
 #include <Arduino.h>
 
+#include <cmath>
+#include <cstring>
+
+#include "app/interval_scheduler.h"
 #include "app/sampling.h"
 #include "app/serial_console.h"
+#include "app/teensy_clock.h"
 #include "board_pins.h"
+#include "core/log_format.h"
+#include "core/log_writer.h"
 #include "core/time_sync.h"
 #include "core/triggers.h"
 #include "drivers/sd_log_sink.h"
@@ -27,11 +38,28 @@
 namespace {
 using namespace adis;
 
+// Firmware version (major<<16)|(minor<<8)|patch, stamped into the log header.
+constexpr std::uint32_t kFirmwareVersion = (1u << 16) | (0u << 8) | 0u;
+
+// How much post-trigger data to pre-allocate for, beyond the pre-trigger window.
+constexpr float kPostTriggerSeconds = 10.0f;
+
+TeensyClock g_clock;
 TimeSync g_time(config::kNominalTicksPerSecond);
-TriggerEngine g_trigger;
-Sampler::Inputs g_inputs;  // all null until concrete drivers land
+Sampler::Inputs g_inputs{&g_clock, &g_time, nullptr,
+                         nullptr,  nullptr, nullptr};  // sensors: drivers TBD
 Sampler g_sampler(g_inputs);
 drivers::SdLogSink g_sink("ADRLOG00.BIN");
+LogWriter g_writer(g_sink);
+IntervalTimerScheduler g_scheduler(g_clock);
+TriggerEngine g_trigger;
+
+bool g_capturing = false;      // false = pre-trigger rolling; true = streaming
+std::uint32_t g_last_flush_ms = 0;
+
+std::int64_t nowUtcUs() {
+  return static_cast<std::int64_t>(std::llround(g_time.toUtc(g_clock.ticks()) * 1.0e6));
+}
 
 class ConsoleHandler : public IConsoleHandler {
  public:
@@ -43,6 +71,10 @@ class ConsoleHandler : public IConsoleHandler {
     Serial.print(config::kRoleName);
     Serial.print(F(" armed="));
     Serial.print(g_trigger.armed() ? 1 : 0);
+    Serial.print(F(" capturing="));
+    Serial.print(g_capturing ? 1 : 0);
+    Serial.print(F(" samples="));
+    Serial.print(static_cast<unsigned long>(g_writer.sampleCount()));
     Serial.print(F(" overruns="));
     Serial.println(static_cast<unsigned long>(g_sampler.overruns()));
   }
@@ -51,6 +83,31 @@ class ConsoleHandler : public IConsoleHandler {
 
 ConsoleHandler g_handler;
 SerialConsole g_console(Serial, g_handler);
+
+logfmt::HeaderInfo buildHeader() {
+  logfmt::HeaderInfo h;
+  h.firmware_version = kFirmwareVersion;
+  h.role = ADIS_ROLE;
+  h.row_rate_hz = config::kSampleRateHz;
+  h.time_source = static_cast<std::uint8_t>(g_time.source());
+  h.calibration_in_use = false;  // set once the SD calibration file is loaded
+  h.start_utc_us = nowUtcUs();
+  h.est_time_error_us =
+      static_cast<std::int64_t>(std::llround(g_time.estErrorS() * 1.0e6));
+  // node_id comes from the SD calibration file (Rule 8); placeholder until then.
+  std::strncpy(h.node_id, config::kRoleName, logfmt::kNameLen);
+  g_sampler.describeChannels(h);
+  return h;
+}
+
+std::uint64_t preallocBytes() {
+  const float secs = config::kPretriggerSeconds + kPostTriggerSeconds;
+  const std::uint64_t rows =
+      static_cast<std::uint64_t>(static_cast<float>(config::kSampleRateHz) * secs);
+  return logfmt::kHeaderSize +
+         rows * logfmt::sampleRecordSize(Sampler::channelCount()) +
+         logfmt::kFooterSize;
+}
 
 }  // namespace
 
@@ -62,30 +119,61 @@ void setup() {
   g_console.begin();
 
   // Placeholder timebase anchor until the GNSS/RTC drivers discipline it.
-  g_time.discipline(0, 0.0, TimeSync::Source::Rtc, 1.0);
+  g_time.discipline(g_clock.ticks(), 0.0, TimeSync::Source::Rtc, 1.0);
 
   g_sampler.begin();
-  g_sink.begin();  // false without a card in the skeleton; ignored here
+
+  // Open + pre-allocate the log and write the header on arm (Rule 7). begin()
+  // returns false without a card; the scheduler still runs so overruns/timing
+  // are observable on the bench.
+  if (g_sink.begin()) {
+    g_writer.begin(buildHeader(), preallocBytes());
+  }
 
   g_trigger.setConfig(TriggerConfig{config::kTrigGThresholdDefault,
                                     config::kTrigKnThresholdDefault, true, true});
   g_trigger.arm();
 
-  // Bring-up aid: report the pre-trigger ring footprint over serial.
-  Serial.print(F("ring capacity="));
-  Serial.print(static_cast<unsigned long>(g_sampler.ringCapacity()));
-  Serial.print(F(" bytes="));
-  Serial.println(static_cast<unsigned long>(g_sampler.ringStorageBytes()));
+  g_scheduler.start(config::kSampleRateHz, &g_sampler);  // hardware-timed (Rule 2)
+  g_last_flush_ms = millis();
 }
 
 void loop() {
   g_console.poll();
 
-  // TODO(after drivers): drive g_sampler.sampleOnce(tick) from an IntervalTimer
-  // / DRDY ISR at config::kSampleRateHz (Rule 2); drain to g_sink (Rule 3);
-  // periodically write a Status record with the overrun count (Rule 4).
+  if (!g_capturing) {
+    // Pre-trigger phase: roll samples through the history window (Rule 7).
+    g_sampler.drainToPretrigger();
 
-  digitalWrite(pins::kStatusLed, ((millis() / 500) & 1u) ? HIGH : LOW);
+    TriggerEvent ev;
+    bool fired = false;
+    if (g_handler.manual_mark_pending) {
+      g_handler.manual_mark_pending = false;
+      fired = g_trigger.onManual(g_time.toUtc(g_clock.ticks()), ev);
+    }
+    // TODO(after drivers expose per-sample values): feed onResultantG / onTensionKn.
+
+    if (fired && g_writer.open()) {
+      g_writer.writeTrigger(
+          static_cast<std::int64_t>(std::llround(ev.t_s * 1.0e6)),
+          static_cast<std::uint8_t>(ev.source), 0, ev.value);
+      g_sampler.flushPretrigger(g_writer);  // history, oldest first
+      g_capturing = true;
+    }
+  } else {
+    // Post-trigger phase: stream live samples straight to the log (Rule 3).
+    g_sampler.drainToWriter(g_writer);
+  }
+
+  // Flush ≈1 Hz so a power loss costs at most ~1 s of data (Rule 7).
+  const std::uint32_t now_ms = millis();
+  if (g_writer.open() && (now_ms - g_last_flush_ms) >= 1000u) {
+    g_last_flush_ms = now_ms;
+    g_writer.flush();
+  }
+
+  digitalWrite(pins::kStatusLed,
+               g_capturing ? HIGH : (((millis() / 500) & 1u) ? HIGH : LOW));
 }
 
 #endif  // ADIS_ROLE != ADIS_ROLE_SYNCMASTER

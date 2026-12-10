@@ -1,30 +1,25 @@
 // ADIS ADR firmware — core/ring_buffer.h
 //
-// Fixed-capacity, single-producer / single-consumer ring buffer.
+// Fixed-capacity, single-producer / single-consumer ring buffer sitting between
+// the sampling context (producer) and the writer (consumer).
 //
-// Design rules this satisfies (see firmware/CLAUDE.md):
-//   - No heap: storage is an in-class array sized at compile time.
-//   - The sampling path (producer, high priority) only ever calls push().
-//   - The drain path (consumer, lower priority) only ever calls pop().
-//   - Never drop a sample silently: a failed push() increments overruns(),
-//     which the logger must persist into the file (Rule 4).
+// Concurrency contract (Rule 3):
+//   - Exactly ONE producer calls push() — on target this is the sampling ISR.
+//   - Exactly ONE consumer calls pop() — on target this is the main loop.
+//   - head_ is owned by the producer, tail_ by the consumer. On the Cortex-M7 a
+//     naturally-aligned 32-bit load/store is atomic, so no lock is needed; the
+//     indices are declared volatile and the data write is ordered before the
+//     index publish with std::atomic_signal_fence (which blocks compiler
+//     reordering between the ISR and main-loop contexts on a single core).
+//   - A failed push() (buffer full) increments overruns_ and returns false.
+//     Overruns are counted, never hidden (Rule 4); the writer records the count.
 //
-// Pre-trigger use: the consumer continuously pops-and-discards to hold a
-// rolling window ~PRETRIGGER_S deep; on a trigger it flushes the window then
-// keeps draining to SD. Because the consumer is always draining, the buffer
-// never fills in normal operation, so drop-on-full (not overwrite-oldest) is
-// the right policy and any overrun is a genuine fault worth counting.
-//
-// Concurrency note: on the Teensy this is written from an IntervalTimer / DRDY
-// ISR (producer) and drained from the main task (consumer). With exactly one
-// producer and one consumer, head_ is owned by the producer and tail_ by the
-// consumer, so this index-based SPSC buffer is correct without a lock PROVIDED
-// head_/tail_ are read/written atomically; a 32-bit aligned load/store is
-// atomic on the Cortex-M7. The logic is identical single-threaded, so the host
-// unit tests exercise exactly the same code.
+// The logic is identical single-threaded, so the host unit tests exercise the
+// same code path.
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,13 +32,16 @@ class RingBuffer {
  public:
   using value_type = T;
 
+  // Producer context only.
   bool push(const T& value) {
-    const std::size_t next = advance(head_);
+    const std::size_t head = head_;
+    const std::size_t next = advance(head);
     if (next == tail_) {  // full
       ++overruns_;
       return false;
     }
-    buffer_[head_] = value;
+    buffer_[head] = value;
+    std::atomic_signal_fence(std::memory_order_release);  // data before index
     head_ = next;
     ++pushed_;
     const std::size_t sz = size();
@@ -51,10 +49,13 @@ class RingBuffer {
     return true;
   }
 
+  // Consumer context only.
   bool pop(T& out) {
-    if (tail_ == head_) return false;  // empty
-    out = buffer_[tail_];
-    tail_ = advance(tail_);
+    const std::size_t tail = tail_;
+    if (tail == head_) return false;  // empty
+    std::atomic_signal_fence(std::memory_order_acquire);  // index before data
+    out = buffer_[tail];
+    tail_ = advance(tail);
     ++popped_;
     return true;
   }
@@ -67,7 +68,7 @@ class RingBuffer {
   static constexpr std::size_t capacity() { return Capacity; }
   static constexpr std::size_t storageBytes() { return sizeof(T) * kStorage; }
 
-  // Rejected pushes (buffer full). The logger must write this into the log so
+  // Rejected pushes (buffer full). The writer persists this into the footer so
   // dropped samples are never silent (Rule 4).
   std::uint32_t overruns() const { return overruns_; }
   std::uint64_t pushed() const { return pushed_; }
@@ -82,19 +83,17 @@ class RingBuffer {
   }
 
  private:
-  // One slot is kept empty to distinguish full from empty, so usable capacity
-  // is Capacity and the backing store is Capacity + 1.
+  // One slot kept empty to tell full from empty; backing store is Capacity + 1.
   static constexpr std::size_t kStorage = Capacity + 1;
-
   static std::size_t advance(std::size_t index) { return (index + 1) % kStorage; }
 
   T buffer_[kStorage]{};
-  std::size_t head_ = 0;  // owned by producer
-  std::size_t tail_ = 0;  // owned by consumer
-  std::uint32_t overruns_ = 0;
-  std::uint64_t pushed_ = 0;
-  std::uint64_t popped_ = 0;
-  std::size_t high_water_ = 0;
+  volatile std::size_t head_ = 0;      // owned by producer
+  volatile std::size_t tail_ = 0;      // owned by consumer
+  volatile std::uint32_t overruns_ = 0;  // producer writes, consumer reads
+  volatile std::size_t high_water_ = 0;
+  std::uint64_t pushed_ = 0;  // producer-only bookkeeping
+  std::uint64_t popped_ = 0;  // consumer-only bookkeeping
 };
 
 }  // namespace adis

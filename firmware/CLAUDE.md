@@ -95,24 +95,31 @@ Or directly: `pio run -e adr_canopy`, `pio run -e adr_canopy -t upload` (hardwar
 third-party warnings never mask ours.
 
 ### Build results (this session)
-All five images build with **zero warnings** at `-Wall -Wextra` on project code, and `pio test -e
-native` runs **24/24 passing** (ring buffer, time sync, trigger engine, log framing).
+All five images build with **zero warnings** at `-Wall -Wextra` on project code. The test gate
+(`make test`) is **32/32 Unity host tests passing** (ring buffer, pre-trigger window, sample
+scheduler, time sync, trigger engine, binary log format + CRC-32) **plus the host round-trip
+integration test** (`tools/test_roundtrip.py`): a file written by the firmware log code round-trips
+through `tools/adr2csv.py` bit-exact for values and exact to the microsecond for time, a truncated
+file is still readable, a corrupted byte is detected (fatal), and a timestamp gap is reported.
 
 Flash is negligible (~50 KB of 8 MB). Teensy 4.1 RAM is two 512 KiB banks: RAM1 (DTCM, stack + fast
-vars) and RAM2 (OCRAM, where the pre-trigger ring buffer is placed via `DMAMEM`).
+vars) and RAM2 (OCRAM, where the acquisition buffers are placed via `DMAMEM`). Two buffers live in
+RAM2 per sampling role: the small ISR→main **ring** (drain-slack only) and the rolling
+**pre-trigger history** window (`PRETRIGGER_S`).
 
-| Env | RAM2 used | RAM2 free | Ring buffer | RAM1 free (stack) |
-|-----|-----------|-----------|-------------|-------------------|
-| adr_struct (500 Hz) | 96,512 | 427,776 (81.6%) | 1,501 × 56 B = 84,056 B | 451,232 (86.1%) |
-| adr_canopy (2000 Hz) | 348,512 | 175,776 (**33.5%**) | 6,001 × 56 B = 336,056 B | 451,232 (86.1%) |
-| adr_extract (2000 Hz) | 348,512 | 175,776 (**33.5%**) | 6,001 × 56 B = 336,056 B | 451,232 (86.1%) |
-| adr_tension (2000 Hz) | 204,512 | 319,776 (61.0%) | 6,001 × 32 B = 192,032 B | 451,232 (86.1%) |
-| syncmaster | 12,416 | 511,872 (97.6%) | none | 484,192 (92.4%) |
+| Env | RAM2 used | RAM2 free | ring + pre-trigger (RAM2) | RAM1 free (stack) |
+|-----|-----------|-----------|---------------------------|-------------------|
+| adr_struct (500 Hz) | 75,520 | 448,768 (85.6%) | ring 126×56 + hist 1000×56 = 63,056 B | 449,632 (85.8%) |
+| adr_canopy (2000 Hz) | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 449,632 (85.8%) |
+| adr_extract (2000 Hz) | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 449,632 (85.8%) |
+| adr_tension (2000 Hz) | 156,512 | 367,776 (70.1%) | ring 501×32 + hist 4000×32 = 144,032 B | 449,632 (85.8%) |
+| syncmaster | 12,416 | 511,872 (97.6%) | none | 483,680 (92.2%) |
 
-**Pre-trigger ring buffer, 2000 Hz roles:** sized `rate × (PRETRIGGER_S + drain-slack)` =
-`2000 × (2.0 + 1.0)` = 6000 samples. The worst case (canopy/extract, 56-byte MotionSample) leaves
-**33.5 % of RAM2 free** (175,776 B) and ~86 % of RAM1 free — comfortably above the 30 % target. The
-tension role leaves 61 %. Pre-trigger and drain-slack seconds are tunables in `config.h`.
+**Pre-trigger sizing, 2000 Hz roles:** the history window is `rate × PRETRIGGER_S` = `2000 × 2.0` =
+4000 samples; the ring is `rate × 0.25 s` (≥64) for SD write-latency bursts only. The worst case
+(canopy/extract, 56-byte MotionSample) leaves **49.5 % of RAM2 free** (259,744 B) and ~86 % of RAM1
+free — comfortably above the 30 % target. The tension role leaves 70 %. `PRETRIGGER_S` and the ring
+seconds are tunables in `config.h`.
 
 ## Folder layout
 ```
@@ -125,18 +132,22 @@ firmware/
     board_pins.h     # authoritative pin map (from the carrier connection list)
     platform.h       # DMAMEM/FASTRUN placement macros (no-ops on host)
     core/            # framework-free headers (host-testable)
-      ring_buffer.h  sample_record.h  time_sync.h  triggers.h  logging.h
+      ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h
+      time_sync.h  triggers.h  log_format.h  log_writer.h
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
-    app/             # Teensy application module headers: sampling/radio_protocol/serial_console/power
-    sim/             # header-only HAL fakes for the native env
+    app/             # Teensy app headers: sampling/radio_protocol/serial_console/power
+                     #   + teensy_clock.h (IMonotonicClock) + interval_scheduler.h (IntervalTimer)
+    sim/             # header-only HAL fakes for the native env (incl. MemoryLogSink)
   src/
-    main.cpp         # ADR entry (setup/loop); skeleton wiring, empty for the Sync Master role
+    main.cpp         # ADR entry (setup/loop); wires scheduler->sampler->ring->writer, empty for Sync Master
     syncmaster.cpp   # Sync Master entry; skeleton, empty for ADR roles
-    core/            # time_sync.cpp  triggers.cpp  logging.cpp  (compiled on host + Teensy)
-    app/             # sampling.cpp  radio_protocol.cpp  serial_console.cpp  power.cpp  (Teensy)
+    core/            # time_sync.cpp  triggers.cpp  log_format.cpp  log_writer.cpp  (host + Teensy)
+    app/             # sampling.cpp  interval_scheduler.cpp  radio_protocol.cpp  serial_console.cpp  power.cpp
     drivers/         # concrete HAL drivers (Teensy): sd_log_sink.cpp (real, SdFat); sensors TBD
-  test/              # Unity host suites: test_ring_buffer/ test_time_sync/ test_trigger/ test_log_record/
-  tools/             # host binary-log -> DropLab CSV converter (to be written)
+  test/              # Unity host suites: test_ring_buffer/ test_pretrigger/ test_scheduler/
+                     #   test_time_sync/ test_trigger/ test_log_format/
+  tools/             # adr2csv.py (log -> DropLab CSV), make_capture.cpp (generator), test_roundtrip.py
+  docs/              # log-format.md (authoritative binary log format v1)
 ```
 `core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
 `app/` and `drivers/` are Teensy-only. The sample type and ring capacity are chosen at compile time
@@ -149,13 +160,19 @@ from the role flag.
   `vz` (fusion stays off the node — to be confirmed).
 
 ## What is real vs skeleton
-- **Real + host-tested:** `core/` (ring buffer with overrun counting, time-sync discipline, trigger
-  engine, binary log framing + CRC16), the HAL interfaces + fakes, and the `SdLogSink` driver
-  (verified against SdFat 2.3.1 sources).
-- **Compile-clean skeletons (no invented behaviour):** `app/sampling` (reads through the HAL, but the
-  ISR cadence is not wired), `app/serial_console`, `app/power`, `app/radio_protocol`, and the
-  `main.cpp` / `syncmaster.cpp` entry points. Sensor drivers (ADXL375, ISM330DHCX, BMP390, NEO-M9N,
-  RFM95W, DS3231, ADS1220, battery, LED) are not written.
+- **Real + host-tested (the core):** `core/` — SPSC ring buffer with overrun counting, pre-trigger
+  history window, sample scheduler (native `ManualSampleScheduler`), time-sync discipline, trigger
+  engine, and the versioned binary **log format + streaming `LogWriter`** with CRC-32 — plus the HAL
+  interfaces + fakes (`MemoryLogSink`). The host tools are real: `adr2csv.py` (binary → DropLab CSV),
+  `make_capture.cpp` (generator using the real log code) and `test_roundtrip.py`. The `SdLogSink`
+  driver is verified against SdFat 2.3.1 sources (incl. `FsFile::preAllocate` for Rule 7).
+- **Compile-clean skeletons (no invented behaviour):** `app/sampling` is wired to the scheduler, ring,
+  pre-trigger and writer, but logs empty samples because the sensor HAL inputs are null; `main.cpp`
+  wires the full capture path (hardware-timed `IntervalTimerScheduler` → sampler → ring → `LogWriter`
+  → `SdLogSink`, ~1 Hz flush) with a placeholder timebase anchor and only the manual-mark trigger
+  path live; `app/teensy_clock` extends `micros()` to a 64-bit monotonic clock; `app/serial_console`,
+  `app/power`, `app/radio_protocol` and `syncmaster.cpp` are stubs. Sensor drivers (ADXL375,
+  ISM330DHCX, BMP390, NEO-M9N, RFM95W, DS3231, ADS1220, battery, LED) are not written.
 
 ## UNVERIFIED items (carry forward until confirmed)
 - `hal::ControlPacket` + `app/radio_protocol` use a **placeholder** wire layout. The real control/sync
@@ -174,12 +191,14 @@ from the role flag.
 6. **Sensor libraries** — which libraries for ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W (each to
    be pinned, not guessed). `SdFat@2.3.1` is chosen for SD.
 7. **LoRa direction** — does an ADR ever transmit (ping/ack), or only receive arm/trigger/sync?
-8. **Pre/post-trigger windows** — confirm `PRETRIGGER_S`, post-trigger duration, and the ring sizing
-   (currently 2.0 s + 1.0 s slack).
+8. **Pre/post-trigger windows** — confirm `PRETRIGGER_S` (currently 2.0 s history) and the
+   post-trigger duration. The ISR→main ring is now sized separately for write-latency only
+   (`kRingSeconds`, 0.25 s); confirm both against the reference.
 9. **node_id naming & SD calibration file** — exact node-id strings and the calibration file format.
 10. **Log file naming / rotation** and tail recovery after power loss on impact.
-11. **Binary record format v1** — field set / packing / endianness in `sample_record.h` /
-    `logging.h`.
+11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
+    sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;
+    confirm it matches what the DropLab analyser expects once the reference is restored.
 12. **Timebase plumbing** — how the DS3231 is set and how the Sync Master beacon carries UTC.
 
 ## Definition of done (each feature)

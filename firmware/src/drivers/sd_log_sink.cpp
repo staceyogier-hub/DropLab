@@ -36,6 +36,14 @@ bool SdLogSink::close() {
   return true;
 }
 
+// FsFile::preAllocate(uint64_t) reserves a contiguous extent so the on-impact
+// file is already sized and a power loss still leaves a readable file (Rule 7).
+// Verified against SdFat 2.3.1 sources in .pio/libdeps.
+bool SdLogSink::preallocate(std::uint64_t bytes) {
+  if (bytes == 0) return true;
+  return g_file.preAllocate(bytes);
+}
+
 }  // namespace drivers
 }  // namespace adis
 

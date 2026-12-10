@@ -3,13 +3,14 @@
 
 #include "config.h"
 
-// The Sync Master does not sample sensors, so this translation unit is empty
-// for that role (its ring buffer must not be allocated).
+// The Sync Master does not sample sensors, so this translation unit is empty for
+// that role (no ring / history must be allocated).
 #if ADIS_ROLE != ADIS_ROLE_SYNCMASTER
 
+#include <cmath>
 #include <cstring>
 
-#include "core/logging.h"
+#include "core/pretrigger.h"
 #include "core/ring_buffer.h"
 #include "core/sample_record.h"
 #include "platform.h"
@@ -17,29 +18,71 @@
 namespace adis {
 namespace {
 
+constexpr std::uint16_t kChannelCount = Sampler::channelCount();
+
 #if ADIS_ROLE == ADIS_ROLE_TENSION
 using SampleT = TensionSample;
-constexpr RecordType kRecordType = RecordType::Tension;
+// Rule 5: a TENSION node emits one node_id per channel. These default names are
+// overridden per unit by the SD calibration file (Rule 8); they travel in the
+// file header so tools/adr2csv.py can label one CSV row per channel.
+const char* const kChannelNames[] = {"SLING-L1", "SLING-L2", "SLING-L3",
+                                     "SLING-L4", "SLING-APEX"};
 #else
 using SampleT = MotionSample;
-constexpr RecordType kRecordType = RecordType::Motion;
+// Raw logged channels; the host converter maps ax/ay/az -> ax_g.. and alt_m, and
+// derives roll/pitch/yaw and vz downstream (fusion stays off the node).
+const char* const kChannelNames[] = {"ax_g",   "ay_g",   "az_g",
+                                     "imu_ax_g", "imu_ay_g", "imu_az_g",
+                                     "gx_dps", "gy_dps", "gz_dps", "alt_m"};
 #endif
 
-// The pre-trigger ring buffer. Placed in OCRAM (RAM2) via DMAMEM so it does not
-// crowd the DTCM (RAM1) that holds the stack. Sized from config (pre-trigger +
-// drain slack at the role's sample rate).
+static_assert(kChannelCount <= logfmt::kMaxChannels,
+              "channel count exceeds log-format header slots");
+static_assert(kChannelCount <= sizeof(kChannelNames) / sizeof(kChannelNames[0]),
+              "channel-name table shorter than channel count");
+
+// The ISR->main queue. Placed in OCRAM (RAM2) via DMAMEM so it does not crowd
+// the DTCM (RAM1) that holds the stack.
 ADIS_DMAMEM RingBuffer<SampleT, config::kRingCapacity> g_ring;
 
-// Status record payload (Rule 4): overruns + high-water occupancy.
-struct StatusPayload {
-  std::uint32_t overruns;
-  std::uint32_t high_water;
-};
+// The rolling PRETRIGGER_S history window (consumer context only). Also in RAM2.
+ADIS_DMAMEM PreTrigger<SampleT, config::kPretriggerCapacity> g_pretrigger;
+
+// Convert a role-typed sample to the flat channel-float array the log format
+// stores. Returns the channel count.
+std::uint16_t extractChannels(const SampleT& s, float* out) {
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  for (std::uint16_t c = 0; c < kChannelCount; ++c) out[c] = s.kN[c];
+#else
+  out[0] = s.hg_g[0];
+  out[1] = s.hg_g[1];
+  out[2] = s.hg_g[2];
+  out[3] = s.imu_g[0];
+  out[4] = s.imu_g[1];
+  out[5] = s.imu_g[2];
+  out[6] = s.gyro_dps[0];
+  out[7] = s.gyro_dps[1];
+  out[8] = s.gyro_dps[2];
+  out[9] = s.alt_m;
+#endif
+  return kChannelCount;
+}
+
+std::int64_t sampleTimeUs(const SampleT& s) {
+  return static_cast<std::int64_t>(std::llround(s.t_s * 1.0e6));
+}
+
+bool writeSample(LogWriter& writer, const SampleT& s) {
+  float ch[kChannelCount];
+  const std::uint16_t n = extractChannels(s, ch);
+  return writer.writeSample(sampleTimeUs(s), ch, n, s.seq, s.flags);
+}
 
 }  // namespace
 
 bool Sampler::begin() {
   g_ring.reset();
+  g_pretrigger.clear();
   seq_ = 0;
   bool ok = true;
   if (in_.highg) ok = in_.highg->begin() && ok;
@@ -49,10 +92,11 @@ bool Sampler::begin() {
   return ok;
 }
 
-bool Sampler::sampleOnce(std::uint64_t tick) {
+void Sampler::onSampleTick(std::uint64_t tick) {
   SampleT s{};
-  s.t_s = in_.time ? in_.time->toUtc(tick)
-                   : static_cast<double>(tick) * (1.0 / config::kNominalTicksPerSecond);
+  s.t_s = in_.time
+              ? in_.time->toUtc(tick)
+              : static_cast<double>(tick) * (1.0 / config::kNominalTicksPerSecond);
   s.seq = seq_++;
 
 #if ADIS_ROLE == ADIS_ROLE_TENSION
@@ -73,39 +117,61 @@ bool Sampler::sampleOnce(std::uint64_t tick) {
   if (in_.baro && in_.baro->readAltitude(s.alt_m)) s.flags |= kBaroValid;
 #endif
 
-  return g_ring.push(s);  // false => overrun counted in g_ring (Rule 4)
+  g_ring.push(s);  // a rejected push is counted as an overrun (Rule 4)
 }
 
-std::size_t Sampler::drainToSink(hal::ILogSink& sink) {
+std::size_t Sampler::drainToPretrigger() {
+  std::size_t moved = 0;
+  SampleT s{};
+  while (g_ring.pop(s)) {
+    g_pretrigger.push(s);
+    ++moved;
+  }
+  return moved;
+}
+
+std::size_t Sampler::flushPretrigger(LogWriter& writer) {
+  std::size_t written = 0;
+  bool ok = true;
+  g_pretrigger.forEach([&](const SampleT& s) {
+    if (ok && writeSample(writer, s)) ++written;
+    else ok = false;
+  });
+  g_pretrigger.clear();
+  return written;
+}
+
+std::size_t Sampler::drainToWriter(LogWriter& writer) {
   std::size_t written = 0;
   SampleT s{};
-  std::uint8_t frame[sizeof(SampleT) + 4];
   while (g_ring.pop(s)) {
-    const std::size_t n =
-        frameRecord(kRecordType, reinterpret_cast<const std::uint8_t*>(&s),
-                    static_cast<std::uint8_t>(sizeof(SampleT)), frame,
-                    sizeof(frame));
-    if (n == 0 || !sink.write(frame, n)) break;
-    written += n;
+    if (!writeSample(writer, s)) break;
+    ++written;
   }
   return written;
 }
 
-bool Sampler::writeStatus(hal::ILogSink& sink) {
-  StatusPayload p{g_ring.overruns(),
-                  static_cast<std::uint32_t>(g_ring.high_water())};
-  std::uint8_t frame[sizeof(StatusPayload) + 4];
-  const std::size_t n =
-      frameRecord(RecordType::Status, reinterpret_cast<const std::uint8_t*>(&p),
-                  static_cast<std::uint8_t>(sizeof(StatusPayload)), frame,
-                  sizeof(frame));
-  return n != 0 && sink.write(frame, n);
+void Sampler::describeChannels(logfmt::HeaderInfo& h) const {
+  h.channel_count = kChannelCount;
+  for (std::uint16_t c = 0; c < kChannelCount; ++c) {
+    std::strncpy(h.channel_names[c], kChannelNames[c], logfmt::kNameLen);
+    h.channel_names[c][logfmt::kNameLen] = '\0';
+  }
+}
+
+const char* Sampler::channelName(std::uint16_t index) {
+  return index < kChannelCount ? kChannelNames[index] : "";
 }
 
 std::uint32_t Sampler::overruns() const { return g_ring.overruns(); }
 std::size_t Sampler::ringCapacity() const { return g_ring.capacity(); }
 std::size_t Sampler::ringStorageBytes() const { return g_ring.storageBytes(); }
 std::size_t Sampler::ringHighWater() const { return g_ring.high_water(); }
+std::size_t Sampler::pretriggerCapacity() const { return g_pretrigger.capacity(); }
+std::size_t Sampler::pretriggerSize() const { return g_pretrigger.size(); }
+std::size_t Sampler::pretriggerStorageBytes() const {
+  return sizeof(SampleT) * config::kPretriggerCapacity;
+}
 
 }  // namespace adis
 

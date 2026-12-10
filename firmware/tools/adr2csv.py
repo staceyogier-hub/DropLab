@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""adr2csv — convert an ADIS ADR binary log (v1) to the DropLab CSV schema.
+
+Reads the binary format specified in docs/log-format.md (and mirrored by the
+firmware in include/core/log_format.h), verifies the header and record-area
+CRC-32, and writes:
+
+    node_id,t_s,ax_g,ay_g,az_g,roll_deg,pitch_deg,yaw_deg,alt_m,vz_mps,tension_kN
+
+A TENSION node (role 4) emits one row per channel, labelled by the channel's
+node_id (Rule 5). Motion nodes emit one row per sample and fill the columns the
+DropLab schema names (ax_g/ay_g/az_g/alt_m); roll/pitch/yaw and vz are derived
+downstream and left blank.
+
+Integrity / quality (firmware Rule 4/7):
+  * a bad header, an unparseable record, or a record-area CRC mismatch is FATAL;
+  * ring-buffer overruns (from the footer) and timestamp gaps are reported, and
+    the tool exits non-zero if either is found, UNLESS --allow-gaps is given
+    (which downgrades both to warnings);
+  * a missing footer (power loss / truncation) is tolerated: the intact records
+    are still converted, with a warning that CRC and overruns can't be checked.
+
+Standard library only (Python 3.8+).
+"""
+
+import argparse
+import csv
+import struct
+import sys
+import zlib
+
+# --- format constants (keep in step with docs/log-format.md) -----------------
+FILE_MAGIC = b"ADR1"
+FOOTER_MAGIC = b"ADRF"
+HEADER_SIZE = 512
+FOOTER_SIZE = 48
+MAX_CHANNELS = 12
+NAME_LEN = 16
+
+REC_SAMPLE = 1
+REC_TRIGGER = 2
+TRIGGER_RECORD_SIZE = 16
+
+ROLE_TENSION = 4
+TIME_SOURCE_NAMES = {0: "none", 1: "rtc", 2: "beacon", 3: "pps"}
+TRIGGER_SOURCE_NAMES = {0: "none", 1: "g_threshold", 2: "kn_threshold",
+                        3: "radio", 4: "manual"}
+
+CSV_COLUMNS = ["node_id", "t_s", "ax_g", "ay_g", "az_g", "roll_deg",
+               "pitch_deg", "yaw_deg", "alt_m", "vz_mps", "tension_kN"]
+
+# Motion channel name -> DropLab CSV column (names not here are logged but have
+# no column in the fixed schema; they feed host fusion, not the raw CSV).
+MOTION_NAME_TO_COLUMN = {"ax_g": "ax_g", "ay_g": "ay_g", "az_g": "az_g",
+                         "alt_m": "alt_m"}
+
+
+class FormatError(Exception):
+    """Fatal: the file is not a readable ADR v1 log."""
+
+
+def crc32(data):
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _name(raw):
+    """Decode a fixed 16-byte name field (NUL-padded, non-UTF-8 tolerated)."""
+    return raw.split(b"\x00", 1)[0].decode("ascii", "replace")
+
+
+def fmt_time(t_us):
+    """Exact seconds string from int64 microseconds (no float rounding)."""
+    sign = "-" if t_us < 0 else ""
+    a = abs(int(t_us))
+    return "%s%d.%06d" % (sign, a // 1_000_000, a % 1_000_000)
+
+
+def fmt_value(v):
+    """Shortest decimal that round-trips the stored float32 value bit-exactly."""
+    return repr(float(v))
+
+
+def parse_header(buf):
+    if len(buf) < HEADER_SIZE:
+        raise FormatError("file shorter than a %d-byte header" % HEADER_SIZE)
+    if buf[0:4] != FILE_MAGIC:
+        raise FormatError("bad file magic %r (expected %r)" % (buf[0:4], FILE_MAGIC))
+    h = {}
+    h["format_version"] = struct.unpack_from("<H", buf, 4)[0]
+    h["header_size"] = struct.unpack_from("<H", buf, 6)[0]
+    h["firmware_version"] = struct.unpack_from("<I", buf, 8)[0]
+    h["role"] = struct.unpack_from("<H", buf, 12)[0]
+    h["channel_count"] = struct.unpack_from("<H", buf, 14)[0]
+    h["row_rate_hz"] = struct.unpack_from("<I", buf, 16)[0]
+    h["time_source"] = buf[20]
+    h["calibration_in_use"] = bool(buf[21] & 0x01)
+    h["sample_record_size"] = struct.unpack_from("<H", buf, 22)[0]
+    h["trigger_record_size"] = struct.unpack_from("<H", buf, 24)[0]
+    h["start_utc_us"] = struct.unpack_from("<q", buf, 32)[0]
+    h["est_time_error_us"] = struct.unpack_from("<q", buf, 40)[0]
+    h["node_id"] = _name(buf[48:64])
+    h["calibration_id"] = _name(buf[64:80])
+    names = []
+    for c in range(MAX_CHANNELS):
+        off = 80 + c * NAME_LEN
+        names.append(_name(buf[off:off + NAME_LEN]))
+    h["channel_names"] = names
+
+    if h["format_version"] != 1:
+        raise FormatError("unsupported format_version %d" % h["format_version"])
+    if h["channel_count"] > MAX_CHANNELS:
+        raise FormatError("channel_count %d exceeds %d" %
+                          (h["channel_count"], MAX_CHANNELS))
+    expect = 12 + 4 * h["channel_count"]
+    if h["sample_record_size"] != expect:
+        raise FormatError("sample_record_size %d inconsistent with channel_count "
+                          "%d (expected %d)" %
+                          (h["sample_record_size"], h["channel_count"], expect))
+
+    stored = struct.unpack_from("<I", buf, HEADER_SIZE - 4)[0]
+    if crc32(buf[:HEADER_SIZE - 4]) != stored:
+        raise FormatError("header CRC-32 mismatch (header corrupt)")
+    return h
+
+
+def parse_footer(buf):
+    """Return the footer dict if the tail is a valid footer, else None."""
+    if len(buf) < HEADER_SIZE + FOOTER_SIZE:
+        return None
+    f = buf[-FOOTER_SIZE:]
+    if f[0:4] != FOOTER_MAGIC:
+        return None
+    if crc32(f[:44]) != struct.unpack_from("<I", f, 44)[0]:
+        return None
+    return {
+        "footer_size": struct.unpack_from("<H", f, 4)[0],
+        "sample_count": struct.unpack_from("<Q", f, 8)[0],
+        "overrun_count": struct.unpack_from("<Q", f, 16)[0],
+        "trigger_count": struct.unpack_from("<Q", f, 24)[0],
+        "end_utc_us": struct.unpack_from("<q", f, 32)[0],
+        "record_area_crc32": struct.unpack_from("<I", f, 40)[0],
+    }
+
+
+def walk_records(area, header):
+    """Yield parsed records; return (samples, triggers, truncated_tail_bytes)."""
+    samples = []
+    triggers = []
+    sample_sz = header["sample_record_size"]
+    trig_sz = header["trigger_record_size"] or TRIGGER_RECORD_SIZE
+    n = len(area)
+    pos = 0
+    truncated = 0
+    while pos < n:
+        rtype = area[pos]
+        if rtype == REC_SAMPLE:
+            if pos + sample_sz > n:
+                truncated = n - pos
+                break
+            flags = area[pos + 1]
+            seq = struct.unpack_from("<H", area, pos + 2)[0]
+            t_us = struct.unpack_from("<q", area, pos + 4)[0]
+            chans = struct.unpack_from("<%df" % header["channel_count"],
+                                       area, pos + 12)
+            samples.append((t_us, seq, flags, chans))
+            pos += sample_sz
+        elif rtype == REC_TRIGGER:
+            if pos + trig_sz > n:
+                truncated = n - pos
+                break
+            source = area[pos + 1]
+            seq = struct.unpack_from("<H", area, pos + 2)[0]
+            t_us = struct.unpack_from("<q", area, pos + 4)[0]
+            value = struct.unpack_from("<f", area, pos + 12)[0]
+            triggers.append((t_us, seq, source, value))
+            pos += trig_sz
+        else:
+            raise FormatError(
+                "unknown record type %d at record-area offset %d "
+                "(stream corrupt or misaligned)" % (rtype, pos))
+    return samples, triggers, truncated
+
+
+def find_gaps(samples, row_rate_hz):
+    """Return a list of (index, prev_t_us, t_us, missed) timestamp gaps."""
+    gaps = []
+    if row_rate_hz <= 0 or len(samples) < 2:
+        return gaps
+    nominal = 1_000_000.0 / row_rate_hz
+    for i in range(1, len(samples)):
+        dt = samples[i][0] - samples[i - 1][0]
+        if dt <= 0:
+            gaps.append((i, samples[i - 1][0], samples[i][0], 0))  # non-monotonic
+        elif dt > 1.5 * nominal:
+            missed = int(round(dt / nominal)) - 1
+            gaps.append((i, samples[i - 1][0], samples[i][0], missed))
+    return gaps
+
+
+def rows_for(header, samples):
+    """Generate CSV rows (dicts) for the DropLab schema."""
+    is_tension = header["role"] == ROLE_TENSION
+    names = header["channel_names"]
+    cc = header["channel_count"]
+    for t_us, _seq, _flags, chans in samples:
+        t_s = fmt_time(t_us)
+        if is_tension:
+            for c in range(cc):
+                row = {k: "" for k in CSV_COLUMNS}
+                row["node_id"] = names[c] or ("ch%d" % c)
+                row["t_s"] = t_s
+                row["tension_kN"] = fmt_value(chans[c])
+                yield row
+        else:
+            row = {k: "" for k in CSV_COLUMNS}
+            row["node_id"] = header["node_id"] or "NODE"
+            row["t_s"] = t_s
+            for c in range(cc):
+                col = MOTION_NAME_TO_COLUMN.get(names[c])
+                if col:
+                    row[col] = fmt_value(chans[c])
+            yield row
+
+
+def convert(path, out, allow_gaps):
+    with open(path, "rb") as fh:
+        buf = fh.read()
+
+    header = parse_header(buf)              # fatal on failure
+    footer = parse_footer(buf)
+    warnings = []
+    fatal = False
+
+    if footer is not None:
+        area = buf[HEADER_SIZE:len(buf) - FOOTER_SIZE]
+    else:
+        area = buf[HEADER_SIZE:]
+        warnings.append("no valid footer (power loss / truncation): record-area "
+                        "CRC and overrun count cannot be checked")
+
+    samples, triggers, truncated = walk_records(area, header)
+    if truncated:
+        warnings.append("record area truncated: %d trailing byte(s) are a "
+                        "partial record and were skipped" % truncated)
+
+    # Record-area CRC (integrity): only possible with a footer.
+    if footer is not None:
+        if crc32(area) != footer["record_area_crc32"]:
+            sys.stderr.write("FATAL: record-area CRC-32 mismatch — the data is "
+                             "corrupt (stored %08X, computed %08X)\n" %
+                             (footer["record_area_crc32"], crc32(area)))
+            return 1  # always fatal, regardless of --allow-gaps
+
+    # Write the CSV.
+    writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
+    writer.writeheader()
+    for row in rows_for(header, samples):
+        writer.writerow(row)
+
+    # --- quality report (to stderr) ---
+    src = TIME_SOURCE_NAMES.get(header["time_source"], str(header["time_source"]))
+    sys.stderr.write(
+        "converted %d sample record(s), %d trigger(s); role=%d rate=%dHz "
+        "channels=%d timebase=%s est_err=%dus node=%s\n" %
+        (len(samples), len(triggers), header["role"], header["row_rate_hz"],
+         header["channel_count"], src, header["est_time_error_us"],
+         header["node_id"]))
+    for t_us, _seq, source, value in triggers:
+        sys.stderr.write("  trigger: source=%s t=%ss value=%g\n" %
+                         (TRIGGER_SOURCE_NAMES.get(source, str(source)),
+                          fmt_time(t_us), value))
+
+    overruns = footer["overrun_count"] if footer is not None else None
+    if overruns:
+        warnings.append("%d sample(s) were dropped (ring overrun, Rule 4)" % overruns)
+
+    gaps = find_gaps(samples, header["row_rate_hz"])
+    for i, prev_t, t, missed in gaps[:20]:
+        if missed > 0:
+            sys.stderr.write("  gap before sample %d: %ss -> %ss (~%d missed)\n" %
+                             (i, fmt_time(prev_t), fmt_time(t), missed))
+        else:
+            sys.stderr.write("  non-monotonic time at sample %d: %ss -> %ss\n" %
+                             (i, fmt_time(prev_t), fmt_time(t)))
+    if len(gaps) > 20:
+        sys.stderr.write("  ... and %d more gap(s)\n" % (len(gaps) - 20))
+
+    found_overruns = bool(overruns)
+    found_gaps = bool(gaps)
+    for w in warnings:
+        sys.stderr.write("WARNING: %s\n" % w)
+
+    if (found_overruns or found_gaps) and not allow_gaps:
+        sys.stderr.write("FAIL: %s found; re-run with --allow-gaps to accept.\n" %
+                         " and ".join(
+                             ([] if not found_overruns else ["overruns"]) +
+                             ([] if not found_gaps else ["timestamp gaps"])))
+        fatal = True
+
+    return 1 if fatal else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Convert an ADIS ADR binary log (v1) to the DropLab CSV schema.")
+    ap.add_argument("input", help="path to the binary .bin log")
+    ap.add_argument("-o", "--output", help="CSV output path (default: stdout)")
+    ap.add_argument("--allow-gaps", action="store_true",
+                    help="downgrade overruns and timestamp gaps from fatal to "
+                         "warnings (CRC and header errors stay fatal)")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.output:
+            with open(args.output, "w", newline="") as out:
+                return convert(args.input, out, args.allow_gaps)
+        else:
+            return convert(args.input, sys.stdout, args.allow_gaps)
+    except FormatError as e:
+        sys.stderr.write("FATAL: %s\n" % e)
+        return 1
+    except FileNotFoundError:
+        sys.stderr.write("FATAL: no such file: %s\n" % args.input)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
