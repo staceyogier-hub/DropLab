@@ -218,6 +218,64 @@ void test_writer_file_roundtrip_bit_exact() {
   TEST_ASSERT_EQUAL_HEX32(crc32(f, 44), rdU32(f + 44));
 }
 
+void test_write_latency_record_roundtrip() {
+  std::uint8_t buf[kWriteLatencyRecordSize];
+  const std::size_t n =
+      serialiseWriteLatency(/*t_us=*/1234567LL, /*max_write_us=*/8200u,
+                            /*burst_count=*/2000u, buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_UINT32(kWriteLatencyRecordSize, n);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<std::uint8_t>(RecordType::WriteLatency),
+                          buf[0]);
+  TEST_ASSERT_EQUAL_UINT8(0, buf[1]);  // reserved
+  TEST_ASSERT_EQUAL_UINT16(2000u, rdU16(&buf[2]));
+  TEST_ASSERT_EQUAL_INT64(1234567LL, rdI64(&buf[4]));
+  TEST_ASSERT_EQUAL_UINT32(8200u, rdU32(&buf[12]));
+
+  std::uint8_t tiny[kWriteLatencyRecordSize - 1];
+  TEST_ASSERT_EQUAL_UINT32(0, serialiseWriteLatency(1, 1, 1, tiny, sizeof(tiny)));
+}
+
+// A write-latency record is a diagnostic: it rides in the CRC'd record area but
+// is not counted as a sample or trigger, and the footer CRC still verifies.
+void test_write_latency_not_counted_but_crc_covered() {
+  sim::MemoryLogSink sink;
+  sink.begin();
+  LogWriter w(sink);
+  HeaderInfo h;
+  h.role = 4;
+  h.channel_count = 2;
+  h.row_rate_hz = 2000;
+  w.begin(h, 0);
+
+  const float v[2] = {1.0f, 2.0f};
+  w.writeSample(1000000, v, 2, 0, 0);
+  TEST_ASSERT_TRUE(w.writeWriteLatency(1000500, /*max_write_us=*/450u,
+                                       /*burst_count=*/3u));
+  w.writeSample(1000500, v, 2, 1, 0);
+  w.finish(1000500, /*overruns=*/0);
+
+  // The diagnostic did not inflate the sample/trigger counts.
+  TEST_ASSERT_EQUAL_UINT64(2, w.sampleCount());
+  TEST_ASSERT_EQUAL_UINT64(0, w.triggerCount());
+
+  const std::vector<std::uint8_t>& bytes = sink.bytes;
+  const std::size_t rec_begin = kHeaderSize;
+  const std::size_t rec_end = bytes.size() - kFooterSize;
+  // Size: header + sample + write-latency + sample + footer.
+  TEST_ASSERT_EQUAL_UINT32(kHeaderSize + 2 * sampleRecordSize(2) +
+                               kWriteLatencyRecordSize + kFooterSize,
+                           bytes.size());
+  // The write-latency record sits right after the first sample and reads back.
+  const std::size_t wl = kHeaderSize + sampleRecordSize(2);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<std::uint8_t>(RecordType::WriteLatency),
+                          bytes[wl]);
+  TEST_ASSERT_EQUAL_UINT16(3u, rdU16(&bytes[wl + 2]));
+  TEST_ASSERT_EQUAL_UINT32(450u, rdU32(&bytes[wl + 12]));
+  // Footer CRC still covers the whole record area (diagnostic included).
+  TEST_ASSERT_EQUAL_HEX32(crc32(&bytes[rec_begin], rec_end - rec_begin),
+                          rdU32(&bytes[rec_end + 40]));
+}
+
 void test_corrupted_record_byte_detected() {
   std::vector<std::uint8_t> bytes = buildCapture(2, 0);
   const std::size_t rec_begin = kHeaderSize;
@@ -254,6 +312,8 @@ int main(int, char**) {
   RUN_TEST(test_crc32_incremental_equals_oneshot);
   RUN_TEST(test_header_roundtrip_and_crc);
   RUN_TEST(test_writer_file_roundtrip_bit_exact);
+  RUN_TEST(test_write_latency_record_roundtrip);
+  RUN_TEST(test_write_latency_not_counted_but_crc_covered);
   RUN_TEST(test_corrupted_record_byte_detected);
   RUN_TEST(test_truncated_file_still_readable);
   return UNITY_END();

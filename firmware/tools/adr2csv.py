@@ -40,8 +40,10 @@ NAME_LEN = 16
 REC_SAMPLE = 1
 REC_TRIGGER = 2
 REC_TIMESTATE = 3
+REC_WRITELATENCY = 4
 TRIGGER_RECORD_SIZE = 16
 TIMESTATE_RECORD_SIZE = 24
+WRITELATENCY_RECORD_SIZE = 16
 
 ROLE_TENSION = 4
 # header.time_source and time-state records carry the Timebase state.
@@ -147,10 +149,15 @@ def parse_footer(buf):
 
 
 def walk_records(area, header):
-    """Parse records; return (samples, triggers, timestates, truncated_bytes)."""
+    """Parse records.
+
+    Returns (samples, triggers, timestates, latencies, truncated_bytes) where
+    latencies is a list of (t_us, max_write_us, burst_count) diagnostic records.
+    """
     samples = []
     triggers = []
     timestates = []
+    latencies = []
     sample_sz = header["sample_record_size"]
     trig_sz = header["trigger_record_size"] or TRIGGER_RECORD_SIZE
     n = len(area)
@@ -189,11 +196,20 @@ def walk_records(area, header):
             est_err_us = struct.unpack_from("<q", area, pos + 12)[0]
             timestates.append((t_us, state, source, est_err_us))
             pos += TIMESTATE_RECORD_SIZE
+        elif rtype == REC_WRITELATENCY:
+            if pos + WRITELATENCY_RECORD_SIZE > n:
+                truncated = n - pos
+                break
+            burst_count = struct.unpack_from("<H", area, pos + 2)[0]
+            t_us = struct.unpack_from("<q", area, pos + 4)[0]
+            max_write_us = struct.unpack_from("<I", area, pos + 12)[0]
+            latencies.append((t_us, max_write_us, burst_count))
+            pos += WRITELATENCY_RECORD_SIZE
         else:
             raise FormatError(
                 "unknown record type %d at record-area offset %d "
                 "(stream corrupt or misaligned)" % (rtype, pos))
-    return samples, triggers, timestates, truncated
+    return samples, triggers, timestates, latencies, truncated
 
 
 def find_gaps(samples, row_rate_hz):
@@ -253,7 +269,7 @@ def convert(path, out, allow_gaps):
         warnings.append("no valid footer (power loss / truncation): record-area "
                         "CRC and overrun count cannot be checked")
 
-    samples, triggers, timestates, truncated = walk_records(area, header)
+    samples, triggers, timestates, latencies, truncated = walk_records(area, header)
     if truncated:
         warnings.append("record area truncated: %d trailing byte(s) are a "
                         "partial record and were skipped" % truncated)
@@ -275,11 +291,17 @@ def convert(path, out, allow_gaps):
     # --- quality report (to stderr) ---
     state = STATE_NAMES.get(header["time_source"], str(header["time_source"]))
     sys.stderr.write(
-        "converted %d sample record(s), %d trigger(s), %d time-state(s); "
+        "converted %d sample record(s), %d trigger(s), %d time-state(s), "
+        "%d write-latency record(s); "
         "role=%d rate=%dHz channels=%d timebase=%s est_err=%dus node=%s\n" %
-        (len(samples), len(triggers), len(timestates), header["role"],
-         header["row_rate_hz"], header["channel_count"], state,
+        (len(samples), len(triggers), len(timestates), len(latencies),
+         header["role"], header["row_rate_hz"], header["channel_count"], state,
          header["est_time_error_us"], header["node_id"]))
+    if latencies:
+        worst = max(l[1] for l in latencies)
+        sys.stderr.write("  SD write latency: worst %d us over %d record(s) "
+                         "(histogram: tools/adr_report.py)\n" %
+                         (worst, len(latencies)))
     for t_us, _seq, source, value in triggers:
         sys.stderr.write("  trigger: source=%s t=%ss value=%g\n" %
                          (TRIGGER_SOURCE_NAMES.get(source, str(source)),

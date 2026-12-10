@@ -95,13 +95,31 @@ Or directly: `pio run -e adr_canopy`, `pio run -e adr_canopy -t upload` (hardwar
 third-party warnings never mask ours.
 
 ### Build results (this session)
-All five images build with **zero warnings** at `-Wall -Wextra` on project code. The test gate
-(`make test`) is **31/31 Unity host tests passing** (ring buffer, pre-trigger window, sample
-scheduler, disciplined timebase, trigger engine, binary log format + CRC-32) **plus the host
-round-trip integration test** (`tools/test_roundtrip.py`): a file written by the firmware log code
-round-trips through `tools/adr2csv.py` bit-exact for values and exact to the microsecond for time, a
-truncated file is still readable, a corrupted byte is detected (fatal), and a timestamp gap is
-reported.
+All five production images **plus the two fake-sensor bench images** (`adr_struct_fake`,
+`adr_tension_fake`) build with **zero warnings** at `-Wall -Wextra` on project code
+(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). The full test gate (`make test`) is
+**74/74 Unity host tests passing** across 11 suites (ring buffer, pre-trigger window, sample
+scheduler, disciplined timebase, trigger engine incl. debounce, binary log format + CRC-32, node
+state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
+parser, LoRa packet codec + link) **plus the host round-trip integration test**
+(`tools/test_roundtrip.py`: firmware-written file → `adr2csv.py` bit-exact for values and exact to
+the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
+gap reported) **plus the bench-report self-test** (`tools/adr_report.py --selftest`: a synthesised
+capture is reported correctly and `adr2csv` skips the type-4 write-latency records).
+
+Measured (host, simulated radio) from the LoRa suite: arming over a 30 %-loss link reaches all 11
+nodes within the retransmit budget; a corrupted packet never arms or triggers; two nodes disciplined
+to the same beacon (±30/−25 ppm crystals, 120 beacons) agree to **0.6 µs**.
+
+**What this session added:** the node capture **state machine** (`core/node_state.h`,
+IDLE/CONFIG/ARMED/LOGGING/POST/OFFLOAD with Rule-7 triggers incl. tension-as-trigger), a
+**watchdog** stall-detector (`core/watchdog.h`) + EEPROM re-arm persistence so a restart during a
+capture opens a **new, non-overlapping file**, the **calibration store** (`core/calibration.h`, SD
+text file keyed by node id — Rule 8) and **console parser** (`core/console_parser.h`), the
+**reconstructed LoRa control packet** (`core/control_packet.h`, 14 bytes — **UNVERIFIED**, Rule 10)
+and link logic (`core/radio_link.h`), and a wired `main.cpp` (node) + `syncmaster.cpp` (Sync Master).
+A new **write-latency diagnostic record** (type 4) lets the bench report histogram real SD write
+latency; `tools/adr_report.py` and `docs/bench-procedure.md` cover the acquisition soak.
 
 Measured timebase worst-cases (simulated 30 ppm fast, 0.003 ppm/s drifting crystal): locked error
 **8.1 µs** (≪ 100 µs target); after PPS loss the reported error bound stays above the true error for
@@ -139,22 +157,26 @@ firmware/
     board_pins.h     # authoritative pin map (from the carrier connection list)
     platform.h       # DMAMEM/FASTRUN placement macros (no-ops on host)
     core/            # framework-free headers (host-testable)
-      ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h
-      timebase.h  triggers.h  log_format.h  log_writer.h
+      ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h  sample_stats.h
+      timebase.h  triggers.h  node_state.h  watchdog.h  calibration.h
+      console_parser.h  control_packet.h  radio_link.h  log_format.h  log_writer.h
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
-    app/             # Teensy app headers: sampling/radio_protocol/serial_console/power
-                     #   + teensy_clock.h (IMonotonicClock) + interval_scheduler.h (IntervalTimer)
+    app/             # Teensy app headers: sampling/serial_console/power/node_watchdog
+                     #   + fake_target_sensors.h + teensy_clock.h + interval_scheduler.h
     sim/             # header-only HAL fakes for the native env (incl. MemoryLogSink)
   src/
-    main.cpp         # ADR entry (setup/loop); wires scheduler->sampler->ring->writer, empty for Sync Master
-    syncmaster.cpp   # Sync Master entry; skeleton, empty for ADR roles
-    core/            # timebase.cpp  triggers.cpp  log_format.cpp  log_writer.cpp  (host + Teensy)
-    app/             # sampling.cpp  interval_scheduler.cpp  radio_protocol.cpp  serial_console.cpp  power.cpp
-    drivers/         # concrete HAL drivers (Teensy): sd_log_sink.cpp (real, SdFat); sensors TBD
-  test/              # Unity host suites: test_ring_buffer/ test_pretrigger/ test_scheduler/
-                     #   test_timebase/ test_trigger/ test_log_format/
-  tools/             # adr2csv.py (log -> DropLab CSV), make_capture.cpp (generator), test_roundtrip.py
-  docs/              # log-format.md (authoritative binary log format v1)
+    main.cpp         # ADR node entry: wires scheduler->sampler->ring->writer + state machine/console/radio
+    syncmaster.cpp   # Sync Master entry: 1 Hz beacon + console roll-call (empty for ADR roles)
+    core/            # timebase/ triggers/ node_state/ calibration/ console_parser/ control_packet/
+                     #   radio_link/ log_format/ log_writer .cpp  (host + Teensy)
+    app/             # sampling.cpp  interval_scheduler.cpp  serial_console.cpp  power.cpp  node_watchdog.cpp
+    drivers/         # Teensy HAL drivers: sd_log_sink.cpp (real, SdFat), battery_adc.cpp,
+                     #   rfm95_radio.cpp (stub); sensor drivers TBD
+  test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
+                     #   log_format/ node_state/ watchdog/ calibration/ console/ radio
+  tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
+                     #   make_capture.cpp (generator), test_roundtrip.py
+  docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md
 ```
 `core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
 `app/` and `drivers/` are Teensy-only. The sample type and ring capacity are chosen at compile time
@@ -170,29 +192,63 @@ from the role flag.
 - **Real + host-tested (the core):** `core/` — SPSC ring buffer with overrun counting, pre-trigger
   history window, sample scheduler (native `ManualSampleScheduler`), the **disciplined `Timebase`**
   (PPS/beacon least-squares fit with outlier rejection, holdover with growing error bound, and an
-  UNLOCKED/BEACON/GNSS/HOLDOVER state machine whose changes are logged — Rule 6), trigger engine, and
-  the versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger and
-  time-state records) — plus the HAL interfaces + fakes (`MemoryLogSink`). The host tools are real: `adr2csv.py` (binary → DropLab CSV),
-  `make_capture.cpp` (generator using the real log code) and `test_roundtrip.py`. The `SdLogSink`
-  driver is verified against SdFat 2.3.1 sources (incl. `FsFile::preAllocate` for Rule 7).
-- **Compile-clean skeletons (no invented behaviour):** `app/sampling` is wired to the scheduler, ring,
-  pre-trigger and writer, but logs empty samples because the sensor HAL inputs are null; `main.cpp`
-  wires the full capture path (hardware-timed `IntervalTimerScheduler` → sampler → ring → `LogWriter`
-  → `SdLogSink`, ~1 Hz flush) with a placeholder timebase anchor and only the manual-mark trigger
-  path live; `app/teensy_clock` extends `micros()` to a 64-bit monotonic clock; `app/serial_console`,
-  `app/power`, `app/radio_protocol` and `syncmaster.cpp` are stubs. Sensor drivers (ADXL375,
-  ISM330DHCX, BMP390, NEO-M9N, RFM95W, DS3231, ADS1220, battery, LED) are not written.
+  UNLOCKED/BEACON/GNSS/HOLDOVER state machine whose changes are logged — Rule 6), the **trigger
+  engine** (G/kN/radio/manual with consecutive-sample debounce), the **node capture state machine**
+  (`core/node_state.h`: IDLE/CONFIG/ARMED/LOGGING/POST/OFFLOAD, arm refusals, pre/post-trigger
+  windows, re-arm-onto-fresh-file), the **watchdog stall detector** (`core/watchdog.h`, timing model
+  for the HW watchdog), the **calibration store** (`core/calibration.h`, SD text format — Rule 8),
+  the **console parser** (`core/console_parser.h`), the **LoRa control codec + link** (
+  `core/control_packet.h` + `core/radio_link.h`: CRC-16 frame, sequence de-dup, roll-call), and the
+  versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger, time-state
+  and write-latency records) — plus the HAL interfaces + fakes (`MemoryLogSink`). The host tools are
+  real: `adr2csv.py` (binary → DropLab CSV), `adr_report.py` (bench report), `make_capture.cpp`
+  (generator using the real log code) and `test_roundtrip.py`. The `SdLogSink` driver is verified
+  against SdFat 2.3.1 sources (incl. `FsFile::preAllocate` for Rule 7).
+- **Wired (real logic, HW layer thin / UNVERIFIED):** `main.cpp` (node) wires the full capture path
+  (hardware-timed `IntervalTimerScheduler` → sampler → ring → `LogWriter` → `SdLogSink`, ~1 Hz flush)
+  to the state machine, calibration, console, power and radio link, with SD write-latency
+  instrumentation; `syncmaster.cpp` runs the 1 Hz beacon + console roll-call. `app/serial_console`
+  is a real line-reader over the core parser; `app/power` reads the battery monitor; `app/teensy_clock`
+  extends `micros()` to a 64-bit monotonic clock; `app/node_watchdog` programs the Teensy WDOG1
+  registers (vendor map — **UNVERIFIED**, not run on hardware this session); `drivers/battery_adc`
+  reads the divider via `analogRead`. The timebase anchor is still an RTC placeholder until the GNSS
+  PPS / beacon drivers feed it.
+- **Stubs / absent (no invented behaviour, Rule 11):** `drivers/rfm95_radio` is an IRadio **stub**
+  (begin() returns false, ops no-op) — the control-link logic is wired but inert until the SX127x
+  register init is written against the datasheet. Without `-D ADIS_FAKE_SENSORS` the sensor HAL
+  inputs are null, so the node reports its required sensors **absent and refuses to arm** (honest);
+  the fake-sensor bench images substitute `app/fake_target_sensors` (benign constants) to exercise
+  the timing/SD path. Sensor drivers (ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W, DS3231, ADS1220)
+  are not written — awaiting datasheets, one at a time.
 
 ## UNVERIFIED items (carry forward until confirmed)
-- `hal::ControlPacket` + `app/radio_protocol` use a **placeholder** wire layout. The real control/sync
-  packet layout is fixed in `SyncMaster.ino` (Rule 10) and is not in the repo; it must replace the
-  placeholder byte-for-byte, both ends together.
+- **LoRa control packet** (`core/control_packet.h`) is a **reconstruction** (magic `0xAD`, command,
+  u16 sequence, u64 epoch, CRC-16/CCITT-FALSE = 14 bytes). The authoritative layout is fixed in the
+  lost `SyncMaster.ino` (Rule 10); this must be reconciled byte-for-byte, both ends together, once it
+  is restored. (`app/radio_protocol` and the old `hal::ControlPacket` were removed; the codec now
+  lives in `core/`.)
+- **LoRa radio parameters** (`config.h`: `kLoraFrequencyHz` 919.9 MHz, `kLoraTxPowerDbm` 14,
+  `kLoraDutyCyclePercent` 1, `kLoraBeaconPeriodMs` 1000) are placeholders set to stay within the
+  **Australian 915 MHz class licence (ACMA LIPD)** — confirm the band edges, power and duty-cycle
+  limits against the current determination before transmitting.
+- **`drivers/rfm95_radio`** is a stub (no SX127x register init). **`app/node_watchdog`** programs
+  WDOG1 from the framework `imxrt.h` register map but has **not been run on hardware** this session;
+  its timing is host-modelled by `core/watchdog.h` only. **`drivers/battery_adc`** uses `analogRead`
+  with a documented 2:1 divider, not a register-level ADC setup.
+- **SD write-latency record** (type 4) and its `main.cpp` instrumentation are host-tested for
+  format/CRC, but the latency *values* are only meaningful on real hardware (bench procedure).
+- `kNodeIndex` in `main.cpp` is a `0` placeholder: the real per-unit id/index mapping comes from the
+  SD calibration file (Rule 8, open question #9).
 - `include/board_pins.h` is from the written spec, not `ADR_carrier_connections.csv`. DRDY pins for
   ADS1220 CS 16/17/20/21 are not specified (only DRDY 15, for CS 14).
 
 ## Open questions (resolve before writing drivers / freezing the log format)
 1. **Restore the reference files** — `ADR_Firmware/`, `SyncMaster/`, `ADR_carrier_connections.csv`.
-2. **Sync packet layout** — field order, sizes, endianness, any CRC/nonce in `SyncMaster.ino`.
+2. **Sync packet layout** — field order, sizes, endianness, any CRC/nonce in `SyncMaster.ino`. The
+   repo's `core/control_packet.h` is a 14-byte reconstruction and must be reconciled against it.
+   Also confirm the **LoRa radio parameters** (frequency / power / duty cycle in `config.h`) against
+   the Australian 915 MHz class licence (ACMA LIPD), and the **node-id → roll-call index** mapping
+   (`kNodeIndex`, open question #9).
 3. **ADS1220 multi-channel** — DRDY handling for CS 16/17/20/21; how 5 load links are serviced at
    2000 SPS each on one SPI bus.
 4. **GNSS velocity convention** — NEO-M9N UBX `velD` sign vs "vz negative for descent".

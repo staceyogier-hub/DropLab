@@ -13,6 +13,7 @@
 #include "core/pretrigger.h"
 #include "core/ring_buffer.h"
 #include "core/sample_record.h"
+#include "core/sample_stats.h"
 #include "platform.h"
 
 namespace adis {
@@ -120,12 +121,31 @@ void Sampler::onSampleTick(std::uint64_t tick) {
   g_ring.push(s);  // a rejected push is counted as an overrun (Rule 4)
 }
 
-std::size_t Sampler::drainToPretrigger() {
+std::size_t Sampler::drainToPretrigger(SampleTap tap, void* ctx) {
   std::size_t moved = 0;
   SampleT s{};
   while (g_ring.pop(s)) {
     g_pretrigger.push(s);
     ++moved;
+    if (tap) {
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+      std::uint8_t which = 0;
+      const float mx = maxTensionKn(s.kN, s.channel_count, which);
+      tap(ctx, s.t_s, 0.0f, false, mx, true);
+#else
+      float g3[3];
+      bool have_g = false;
+      if (s.flags & kHighGValid) {
+        g3[0] = s.hg_g[0]; g3[1] = s.hg_g[1]; g3[2] = s.hg_g[2];
+        have_g = true;
+      } else if (s.flags & kImuValid) {
+        g3[0] = s.imu_g[0]; g3[1] = s.imu_g[1]; g3[2] = s.imu_g[2];
+        have_g = true;
+      }
+      const float g = have_g ? resultantG(g3) : 0.0f;
+      tap(ctx, s.t_s, g, have_g, 0.0f, false);
+#endif
+    }
   }
   return moved;
 }

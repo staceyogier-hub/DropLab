@@ -13,3 +13,7 @@
 tools/make_capture
 *.bin
 *.expected
+
+# Python bytecode (host tools)
+__pycache__/
+*.pyc

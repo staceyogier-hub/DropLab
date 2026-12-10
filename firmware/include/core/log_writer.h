@@ -35,6 +35,10 @@ class LogWriter {
   // Persist a timebase state change (Rule 6): state + estimated error.
   bool writeTimeState(std::int64_t t_us, std::uint8_t state, std::uint8_t source,
                       std::int64_t est_err_us);
+  // Diagnostic: worst SD write-burst time (µs) over the last flush interval and
+  // how many bursts it covers. Not counted as a sample or trigger.
+  bool writeWriteLatency(std::int64_t t_us, std::uint32_t max_write_us,
+                         std::uint16_t burst_count);
 
   bool flush();
 

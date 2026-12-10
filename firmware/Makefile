@@ -4,6 +4,7 @@
 #   make test        run host unit tests AND the host round-trip integration test
 #   make test-unit   run host Unity unit tests only (native env)
 #   make roundtrip   build the capture generator and run the adr2csv round-trip
+#   make report-selftest  run the bench report (tools/adr_report.py) self-test
 #   make demo        produce a sample 5 s / 5-channel TENSION CSV (demo/)
 #   make size        build and print flash/RAM usage per firmware image
 #   make clean       remove build artefacts
@@ -15,19 +16,23 @@ PY  ?= python3
 CXX ?= g++
 DEMO_DIR ?= demo
 
-.PHONY: build-all test test-unit roundtrip demo size clean
+.PHONY: build-all test test-unit roundtrip report-selftest demo size clean
 
 build-all:
 	$(PIO) run
 
-# The full test gate: Unity host suites plus the firmware->adr2csv round-trip.
-test: test-unit roundtrip
+# The full test gate: Unity host suites, the firmware->adr2csv round-trip, and
+# the bench report self-test.
+test: test-unit roundtrip report-selftest
 
 test-unit:
 	$(PIO) test -e native
 
 roundtrip:
 	$(PY) tools/test_roundtrip.py
+
+report-selftest:
+	$(PY) tools/adr_report.py --selftest
 
 # Build the generator against the real firmware log code and emit a demo CSV.
 demo:

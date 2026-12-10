@@ -139,6 +139,19 @@ std::size_t serialiseTimeState(std::int64_t t_us, std::uint8_t state,
   return kTimeStateRecordSize;
 }
 
+std::size_t serialiseWriteLatency(std::int64_t t_us, std::uint32_t max_write_us,
+                                  std::uint16_t burst_count, std::uint8_t* out,
+                                  std::size_t out_cap) {
+  if (out_cap < kWriteLatencyRecordSize) return 0;
+  std::memset(out, 0, kWriteLatencyRecordSize);
+  out[0] = static_cast<std::uint8_t>(RecordType::WriteLatency);
+  // out[1] reserved
+  putU16(out + 2, burst_count);
+  putI64(out + 4, t_us);
+  putU32(out + 12, max_write_us);
+  return kWriteLatencyRecordSize;
+}
+
 std::size_t serialiseFooter(const FooterInfo& f, std::uint8_t* out,
                             std::size_t out_cap) {
   if (out_cap < kFooterSize) return 0;

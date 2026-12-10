@@ -34,6 +34,11 @@ struct TriggerConfig {
   float kn_threshold = 0.0f;   // tension kN to fire KnThreshold (<=0 disables)
   bool radio_enabled = true;   // accept radio trigger packets
   bool manual_enabled = true;  // accept manual marks
+  // Debounce: a threshold must be met for this many CONSECUTIVE samples before
+  // it fires, so a single noisy spike does not trigger a capture while a real
+  // sustained event still does. 0/1 fire on the first crossing. Only the
+  // threshold sources (g/kN) are debounced; radio and manual are deliberate.
+  std::uint16_t debounce_samples = 1;
 };
 
 // Single-shot per arm: once a trigger fires, further crossings are ignored
@@ -50,6 +55,8 @@ class TriggerEngine {
     armed_ = true;
     fired_ = false;
     last_ = TriggerEvent{};
+    g_run_ = 0;
+    kn_run_ = 0;
   }
   void disarm() { armed_ = false; }
   bool armed() const { return armed_; }
@@ -68,6 +75,8 @@ class TriggerEngine {
   bool armed_ = false;
   bool fired_ = false;
   TriggerEvent last_{};
+  std::uint16_t g_run_ = 0;   // consecutive over-threshold g samples
+  std::uint16_t kn_run_ = 0;  // consecutive over-threshold kN samples
 };
 
 }  // namespace adis

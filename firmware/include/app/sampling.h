@@ -56,9 +56,16 @@ class Sampler : public ISampleSink {
   // ring (Rule 4); the sample is never silently dropped.
   void onSampleTick(std::uint64_t tick) override;
 
+  // Per-sample callback invoked by drainToPretrigger for each sample moved, with
+  // the trigger-relevant scalars (Rule 7): resultant g from the high-g/IMU accel
+  // and the largest active load channel in kN. The NodeController feeds these to
+  // the trigger engine. Runs in the consumer (main) context, never the ISR.
+  using SampleTap = void (*)(void* ctx, double t_s, float resultant_g,
+                             bool have_g, float max_kN, bool have_kN);
+
   // Consumer (main loop, Rule 3). Drain the ring into the rolling pre-trigger
-  // history; returns the number of samples moved.
-  std::size_t drainToPretrigger();
+  // history, invoking `tap` (if non-null) per sample; returns samples moved.
+  std::size_t drainToPretrigger(SampleTap tap = nullptr, void* ctx = nullptr);
 
   // On trigger: write the whole pre-trigger history to the log, oldest first
   // (Rule 7). Returns the number of samples written. Clears the history.

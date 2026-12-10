@@ -122,6 +122,27 @@ constexpr float kPretriggerSeconds = 2.0f;   // PRETRIGGER_S history window
 constexpr float kRingSeconds = 0.25f;        // ISR->main queue depth (drain slack)
 constexpr float kTrigGThresholdDefault = 3.0f;   // resultant g (INDICATIVE)
 constexpr float kTrigKnThresholdDefault = 0.0f;  // kN; 0 disables by default
+// A threshold must hold for this many CONSECUTIVE samples before it fires, so a
+// single noisy sample cannot trigger a capture while a real event still does.
+constexpr std::uint16_t kTriggerDebounceSamples = 2;
+constexpr float kPostTriggerSeconds = 10.0f;  // keep logging this long post-trigger
+
+// --- Node application (state machine, power, watchdog) ---
+constexpr float kLowBatteryVolts = 3.3f;        // stop logging cleanly below this
+constexpr std::uint32_t kWatchdogTimeoutMs = 2000;  // main-loop stall -> reset
+constexpr std::uint8_t kExpectedNodeCount = 11;     // Sync Master roll-call size
+
+// --- LoRa control link (915 MHz band, CONTROL ONLY — Rule 1) ---
+// DEFAULTS, marked for the operator to CONFIRM against the Australian
+// Radiocommunications (Low Interference Potential Devices) Class Licence for the
+// 915-928 MHz band (administered by the ACMA). These are deliberately
+// conservative starting values and are NOT legal advice; CONFIRM the permitted
+// frequency, maximum EIRP and any duty-cycle limit against the class licence in
+// force before transmitting. UNVERIFIED (regulatory + against SyncMaster.ino).
+constexpr std::uint32_t kLoraFrequencyHz = 919'900'000;  // mid-band, off the edges
+constexpr std::int8_t kLoraTxPowerDbm = 14;       // 25 mW; CONFIRM max EIRP allowed
+constexpr std::uint8_t kLoraDutyCyclePercent = 1;  // CONFIRM any duty-cycle limit
+constexpr std::uint32_t kLoraBeaconPeriodMs = 1000;  // 1 Hz sync beacon cadence
 
 // The ISR->main ring only needs to cover SD write-latency bursts, so it is
 // small; the rolling pre-trigger HISTORY is held separately (see

@@ -1,15 +1,16 @@
 // ADIS ADR firmware — app/serial_console.h
 //
 // USB-serial maintenance console (no networking — Rule 1). Non-blocking line
-// reader over an Arduino Stream, dispatching simple commands to a handler.
-// Fixed line buffer, no String and no blocking reads (Rule 3).
-//
-// SKELETON: the command set is minimal (arm / disarm / mark / status / help);
-// extend once the application control flow is settled.
+// reader over an Arduino Stream. The grammar lives in the framework-free,
+// host-tested core/console_parser.h; this class only buffers a line and hands
+// the parsed command to a handler, which carries out the action and prints to
+// the same Stream. Fixed line buffer, no String, no blocking reads (Rule 3).
 
 #pragma once
 
 #include <cstddef>
+
+#include "core/console_parser.h"
 
 class Stream;  // Arduino
 
@@ -18,10 +19,8 @@ namespace adis {
 class IConsoleHandler {
  public:
   virtual ~IConsoleHandler() = default;
-  virtual void onArm() = 0;
-  virtual void onDisarm() = 0;
-  virtual void onManualMark() = 0;
-  virtual void onStatus() = 0;
+  // Carry out a parsed command, printing any response to `out`.
+  virtual void onCommand(const ParsedCommand& cmd, Stream& out) = 0;
 };
 
 class SerialConsole {
@@ -35,7 +34,7 @@ class SerialConsole {
  private:
   void dispatch();
 
-  static constexpr std::size_t kLineMax = 32;
+  static constexpr std::size_t kLineMax = 48;
   Stream& io_;
   IConsoleHandler& handler_;
   char line_[kLineMax] = {0};

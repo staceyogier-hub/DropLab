@@ -102,6 +102,7 @@ type**, so a reader identifies a record and its length without any other state:
 - type `1` = sample → `sample_record_size` bytes (from the header)
 - type `2` = trigger → `trigger_record_size` bytes (= 16)
 - type `3` = time-state → 24 bytes
+- type `4` = write-latency → 16 bytes (diagnostic; not emitted as CSV)
 
 ### Sample record — `12 + 4*channel_count` bytes
 
@@ -140,6 +141,25 @@ Written whenever the disciplined timebase's state or estimated error changes
 | 4 | 8 | i64 | t_us | time of the change, UTC microseconds |
 | 12| 8 | i64 | est_err_us | estimated timebase error at the change, microseconds |
 | 20| 4 | —   | reserved | zero |
+
+### Write-latency record — 16 bytes
+
+A **diagnostic** record the firmware emits once per flush interval (≈1 Hz) while
+logging. It carries the worst SD write-burst time observed since the previous
+write-latency record, so a bench run's SD write behaviour is recoverable from the
+file alone (sample timestamps cannot show it — samples are timestamped at
+acquisition in the ISR, not when they reach the card). `tools/adr_report.py`
+reads these to build the SD write-latency histogram; `adr2csv.py` skips them (it
+emits no CSV row). It is **not** counted in `sample_count`/`trigger_count`, but it
+**is** covered by `record_area_crc32` like any other record.
+
+| Offset | Size | Type | Field | Notes |
+|-------:|-----:|------|-------|-------|
+| 0 | 1 | u8  | type | `4` |
+| 1 | 1 | —   | reserved | zero |
+| 2 | 2 | u16 | burst_count | SD write bursts covered by this record |
+| 4 | 8 | i64 | t_us | time the record was written, UTC microseconds |
+| 12| 4 | u32 | max_write_us | worst single write-burst time in the interval (µs) |
 
 ---
 
@@ -186,7 +206,8 @@ Check value: `CRC32("123456789") = 0xCBF43926`.
   `node_id,t_s,ax_g,ay_g,az_g,roll_deg,pitch_deg,yaw_deg,alt_m,vz_mps,tension_kN`.
   A TENSION file produces **one row per channel** (Rule 5); a motion file
   produces one row per sample. Trigger and time-state records are reported on
-  stderr, not emitted as CSV rows.
+  stderr, not emitted as CSV rows. Write-latency records are skipped (their
+  worst value is summarised on stderr; `tools/adr_report.py` histograms them).
 - If a footer is present, verifies `record_area_crc32`; a mismatch is **fatal**
   (a corrupted byte is detected).
 - Reports the footer `overrun_count` and any **timestamp gaps** (sample spacing

@@ -17,19 +17,25 @@ bool TriggerEngine::onResultantG(double t_s, float resultant_g,
                                  TriggerEvent& ev) {
   if (!armed_ || fired_) return false;
   if (cfg_.g_threshold <= 0.0f) return false;
-  if (resultant_g >= cfg_.g_threshold) {
-    return fire(TriggerSource::GThreshold, t_s, resultant_g, ev);
+  if (resultant_g < cfg_.g_threshold) {
+    g_run_ = 0;  // crossing must be CONSECUTIVE (debounce)
+    return false;
   }
-  return false;
+  const std::uint16_t need = cfg_.debounce_samples ? cfg_.debounce_samples : 1;
+  if (++g_run_ < need) return false;
+  return fire(TriggerSource::GThreshold, t_s, resultant_g, ev);
 }
 
 bool TriggerEngine::onTensionKn(double t_s, float kN, TriggerEvent& ev) {
   if (!armed_ || fired_) return false;
   if (cfg_.kn_threshold <= 0.0f) return false;
-  if (kN >= cfg_.kn_threshold) {
-    return fire(TriggerSource::KnThreshold, t_s, kN, ev);
+  if (kN < cfg_.kn_threshold) {
+    kn_run_ = 0;  // debounce: reset the run on any sub-threshold sample
+    return false;
   }
-  return false;
+  const std::uint16_t need = cfg_.debounce_samples ? cfg_.debounce_samples : 1;
+  if (++kn_run_ < need) return false;
+  return fire(TriggerSource::KnThreshold, t_s, kN, ev);
 }
 
 bool TriggerEngine::onRadio(double t_s, TriggerEvent& ev) {

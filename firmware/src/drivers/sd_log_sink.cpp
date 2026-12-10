@@ -1,8 +1,10 @@
 // ADIS ADR firmware — drivers/sd_log_sink.cpp
 //
 // Verified against SdFat 2.3.1 sources in .pio/libdeps (Rule 11): SdFs::begin
-// (SdioConfig), FsFile::open(path, oflag), FsFile::write(buf,count),
-// FsFile::sync()/flush(), FsFile::close(); oflags in common/FsApiConstants.h.
+// (SdioConfig), freeClusterCount()/bytesPerCluster()/ls(print_t*, LS_SIZE),
+// FsFile::open(path, oflag), write(buf,count), sync()/flush(), close(),
+// preAllocate(uint64), read(buf,count), operator bool()/isOpen(); oflags and
+// LS_SIZE in common/FsApiConstants.h.
 #include "drivers/sd_log_sink.h"
 
 #if defined(ARDUINO)
@@ -12,14 +14,21 @@
 namespace adis {
 namespace drivers {
 namespace {
-// One SD per node; a single FS/file instance suffices.
+// One SD per node; a single FS + current-capture file instance suffices.
 SdFs g_sd;
 FsFile g_file;
 }  // namespace
 
 bool SdLogSink::begin() {
-  if (!g_sd.begin(SdioConfig(FIFO_SDIO))) return false;
-  return g_file.open(path_, O_WRONLY | O_CREAT | O_TRUNC);
+  if (mounted_) return true;
+  mounted_ = g_sd.begin(SdioConfig(FIFO_SDIO));
+  return mounted_;
+}
+
+bool SdLogSink::openPath(const char* path) {
+  if (!mounted_ && !begin()) return false;
+  if (g_file) g_file.close();
+  return g_file.open(path, O_WRONLY | O_CREAT | O_TRUNC);
 }
 
 bool SdLogSink::write(const std::uint8_t* data, std::size_t len) {
@@ -32,16 +41,53 @@ bool SdLogSink::flush() {
 }
 
 bool SdLogSink::close() {
-  g_file.close();
+  if (g_file) g_file.close();
   return true;
 }
 
 // FsFile::preAllocate(uint64_t) reserves a contiguous extent so the on-impact
 // file is already sized and a power loss still leaves a readable file (Rule 7).
-// Verified against SdFat 2.3.1 sources in .pio/libdeps.
 bool SdLogSink::preallocate(std::uint64_t bytes) {
   if (bytes == 0) return true;
   return g_file.preAllocate(bytes);
+}
+
+std::uint64_t SdLogSink::freeBytes() {
+  if (!mounted_) return 0;
+  return static_cast<std::uint64_t>(g_sd.freeClusterCount()) *
+         g_sd.bytesPerCluster();
+}
+
+void SdLogSink::listFiles(Print& out) {
+  if (!mounted_) {
+    out.println("no card");
+    return;
+  }
+  g_sd.ls(&out, LS_SIZE);
+}
+
+bool SdLogSink::dumpFile(const char* path, Print& out) {
+  if (!mounted_) return false;
+  FsFile f;
+  if (!f.open(path, O_RDONLY)) return false;
+  std::uint8_t buf[256];
+  int n;
+  while ((n = f.read(buf, sizeof buf)) > 0) {
+    out.write(buf, static_cast<std::size_t>(n));
+  }
+  f.close();
+  return true;
+}
+
+std::size_t SdLogSink::readFile(const char* path, char* buf, std::size_t cap) {
+  if (!mounted_ || cap == 0) return 0;
+  FsFile f;
+  if (!f.open(path, O_RDONLY)) return 0;
+  const int n = f.read(buf, cap - 1);
+  f.close();
+  if (n <= 0) return 0;
+  buf[n] = '\0';
+  return static_cast<std::size_t>(n);
 }
 
 }  // namespace drivers

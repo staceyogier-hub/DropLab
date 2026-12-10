@@ -27,17 +27,24 @@ constexpr std::size_t kFooterSize = 48;
 constexpr std::size_t kMaxChannels = 12;   // channel-name slots in the header
 constexpr std::size_t kNameLen = 16;       // fixed width of each name field
 
-enum class RecordType : std::uint8_t { Sample = 1, Trigger = 2, TimeState = 3 };
+enum class RecordType : std::uint8_t {
+  Sample = 1,
+  Trigger = 2,
+  TimeState = 3,
+  WriteLatency = 4,
+};
 
 // Fixed record sizes (bytes).
-//   Sample   : type(1) flags(1) seq(2) t_us(8) + channel_count * float32
-//   Trigger  : type(1) source(1) seq(2) t_us(8) value(4)
-//   TimeState: type(1) state(1) source(1) rsvd(1) t_us(8) est_err_us(8) rsvd(4)
+//   Sample      : type(1) flags(1) seq(2) t_us(8) + channel_count * float32
+//   Trigger     : type(1) source(1) seq(2) t_us(8) value(4)
+//   TimeState   : type(1) state(1) source(1) rsvd(1) t_us(8) est_err_us(8) rsvd(4)
+//   WriteLatency: type(1) rsvd(1) burst_count(2) t_us(8) max_write_us(4)
 constexpr std::size_t sampleRecordSize(std::uint16_t channel_count) {
   return 12 + 4u * channel_count;
 }
 constexpr std::size_t kTriggerRecordSize = 16;
 constexpr std::size_t kTimeStateRecordSize = 24;
+constexpr std::size_t kWriteLatencyRecordSize = 16;
 
 // In-memory view of the header (not the wire layout).
 struct HeaderInfo {
@@ -93,6 +100,15 @@ std::size_t serialiseTrigger(std::int64_t t_us, std::uint8_t source,
 std::size_t serialiseTimeState(std::int64_t t_us, std::uint8_t state,
                                std::uint8_t source, std::int64_t est_err_us,
                                std::uint8_t* out, std::size_t out_cap);
+
+// One write-latency diagnostic record of kWriteLatencyRecordSize bytes. The
+// firmware emits one per flush interval carrying the worst SD write-burst time
+// (microseconds) observed since the last record and how many bursts it covers.
+// Diagnostic only: not a sample/trigger, so it is excluded from the CSV but is
+// read by tools/adr_report.py to build the SD write-latency histogram.
+std::size_t serialiseWriteLatency(std::int64_t t_us, std::uint32_t max_write_us,
+                                  std::uint16_t burst_count, std::uint8_t* out,
+                                  std::size_t out_cap);
 
 // Full kFooterSize-byte footer incl. trailing footer CRC-32.
 std::size_t serialiseFooter(const FooterInfo& f, std::uint8_t* out,

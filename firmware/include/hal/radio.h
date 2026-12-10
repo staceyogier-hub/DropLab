@@ -1,40 +1,31 @@
 // ADIS ADR firmware — hal/radio.h
-// RFM95W LoRa CONTROL link interface. No Arduino, no register values.
+// RFM95W 915 MHz LoRa CONTROL link interface. No Arduino, no register values.
 //
-// The link carries ONLY arm / trigger / sync / ping control packets. Sensor
-// data is NEVER transmitted (Rule 1).
+// The link carries ONLY control frames (arm / trigger / sync / ping /
+// ping-reply). Sensor data is NEVER transmitted over it (Rule 1). Frames are
+// opaque bytes at this layer; the on-wire layout and the (de)serialisers live in
+// core/control_packet.h and the link logic in core/radio_link.h, both of which
+// are framework-free and host-tested.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace adis {
 namespace hal {
 
-enum class ControlType : std::uint8_t {
-  Unknown = 0,
-  Arm = 1,
-  Trigger = 2,
-  Sync = 3,
-  Ping = 4,
-};
-
-// UNVERIFIED — PLACEHOLDER decoded view. The real on-wire control/sync packet
-// layout is fixed in SyncMaster.ino and MUST be copied verbatim once that file
-// is available (Rule 10). Byte-level (de)serialisation lives in the
-// radio_protocol module against the real SyncMaster definition.
-struct ControlPacket {
-  ControlType type = ControlType::Unknown;
-  double utc = 0.0;       // present for Sync; UTC seconds
-  std::uint32_t seq = 0;  // sequence / nonce (shape UNVERIFIED)
-};
-
 class IRadio {
  public:
   virtual ~IRadio() = default;
   virtual bool begin() = 0;
-  virtual bool poll() = 0;                       // service the radio
-  virtual bool receive(ControlPacket& out) = 0;  // true if a packet was decoded
-  virtual bool sendControl(const ControlPacket& p) = 0;  // control only (Rule 1)
+  virtual bool poll() = 0;  // service the radio (receive into an internal queue)
+
+  // Copy the next received control frame into buf[cap]; set len and return true
+  // if one was available, false if the queue was empty.
+  virtual bool receive(std::uint8_t* buf, std::size_t cap, std::size_t& len) = 0;
+
+  // Transmit one control frame (control only — Rule 1).
+  virtual bool send(const std::uint8_t* buf, std::size_t len) = 0;
 };
 
 }  // namespace hal

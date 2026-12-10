@@ -57,6 +57,18 @@ bool LogWriter::writeTimeState(std::int64_t t_us, std::uint8_t state,
   return true;
 }
 
+bool LogWriter::writeWriteLatency(std::int64_t t_us, std::uint32_t max_write_us,
+                                  std::uint16_t burst_count) {
+  if (!open_) return false;
+  std::uint8_t buf[logfmt::kWriteLatencyRecordSize];
+  const std::size_t n = logfmt::serialiseWriteLatency(t_us, max_write_us,
+                                                       burst_count, buf,
+                                                       sizeof(buf));
+  if (n == 0 || !sink_.write(buf, n)) return false;
+  rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
+  return true;
+}
+
 bool LogWriter::flush() { return sink_.flush(); }
 
 bool LogWriter::finish(std::int64_t end_utc_us, std::uint64_t overrun_count) {

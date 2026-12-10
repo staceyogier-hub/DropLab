@@ -1,88 +1,141 @@
 // ADIS ADR firmware — src/main.cpp (ADR node entry point)
 //
-// Wires the core together end to end: a hardware-timed IntervalTimer scheduler
-// (Rule 2) fires the Sampler from an ISR; the Sampler pushes into the SPSC ring
-// (Rule 3); the main loop drains the ring into the rolling pre-trigger history
-// and, on a trigger, flushes that history and streams live samples to the SD log
-// through the LogWriter (Rules 4/5/7), flushing ≈1 Hz so a power loss costs at
-// most ~1 s (Rule 7).
+// Wires the whole node together: a hardware-timed IntervalTimer scheduler (Rule
+// 2) fires the Sampler from an ISR; the Sampler pushes into the SPSC ring (Rule
+// 3); the main loop drains the ring, feeding each sample's trigger scalars to
+// the NodeController (core/node_state.h). The controller owns the capture state
+// machine (IDLE/CONFIG/ARMED/LOGGING/POST/OFFLOAD) and trigger logic (Rule 7);
+// it returns NodeOutcomes that this file applies to the LogWriter/SdLogSink
+// (open a fresh file, flush pre-trigger history, write the trigger record,
+// close). A USB-serial console drives it; a 1 Hz-flush keeps a power loss cheap
+// (Rule 7); the hardware watchdog restarts a stalled node, which then re-arms
+// onto a NEW file so a restart during a capture yields a second, non-overlapping
+// file.
 //
-// SKELETON boundaries (no invented behaviour, Rule 11): the sensor HAL inputs are
-// null until the concrete drivers are written, so the Sampler logs empty samples;
-// the timebase is anchored with a placeholder until the GNSS/RTC drivers
-// discipline it; and only the manual-mark trigger path is wired (the g/kN
-// detectors need per-sample values the Sampler does not yet expose). The Sync
-// Master build (ADIS_ROLE_SYNCMASTER) has its own entry point in syncmaster.cpp.
+// SKELETON boundaries (Rule 11): the sensor HAL inputs are null unless the
+// -D ADIS_FAKE_SENSORS bench flag substitutes on-target fakes, so without it the
+// node reports its required sensors ABSENT and refuses to arm (honest — no
+// invented sensor behaviour). The radio driver (drivers/rfm95_radio) is a stub,
+// so the (host-tested) control-link logic is wired but inert until that physical
+// layer is written. The Sync Master build has its own entry point in
+// syncmaster.cpp.
 
 #include "config.h"
 
 #if ADIS_ROLE != ADIS_ROLE_SYNCMASTER
 
 #include <Arduino.h>
+#include <EEPROM.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "app/interval_scheduler.h"
+#include "app/node_watchdog.h"
+#include "app/power.h"
 #include "app/sampling.h"
 #include "app/serial_console.h"
 #include "app/teensy_clock.h"
 #include "board_pins.h"
+#include "core/calibration.h"
+#include "core/console_parser.h"
+#include "core/control_packet.h"
 #include "core/log_format.h"
 #include "core/log_writer.h"
+#include "core/node_state.h"
+#include "core/radio_link.h"
 #include "core/timebase.h"
-#include "core/triggers.h"
+#include "drivers/battery_adc.h"
+#include "drivers/rfm95_radio.h"
 #include "drivers/sd_log_sink.h"
 #include "platform.h"
+
+#if defined(ADIS_FAKE_SENSORS)
+#include "app/fake_target_sensors.h"
+#endif
 
 namespace {
 using namespace adis;
 
 // Firmware version (major<<16)|(minor<<8)|patch, stamped into the log header.
-constexpr std::uint32_t kFirmwareVersion = (1u << 16) | (0u << 8) | 0u;
+constexpr std::uint32_t kFirmwareVersion = (1u << 16) | (1u << 8) | 0u;  // 1.1.0
+const char* const kVersionString = "1.1.0";
 
-// How much post-trigger data to pre-allocate for, beyond the pre-trigger window.
-constexpr float kPostTriggerSeconds = 10.0f;
+// This node's index in the Sync Master roll-call (0..kExpectedNodeCount-1).
+// UNVERIFIED placeholder: the real per-unit id/index comes from the SD
+// calibration file (Rule 8, open question #9); 0 until that mapping is defined.
+constexpr std::uint8_t kNodeIndex = 0;
 
+// --- hardware + core objects ---
 TeensyClock g_clock;
 Timebase g_time;  // disciplined UTC timebase (Rule 6); defaults from config.h
-Sampler::Inputs g_inputs{&g_clock, &g_time, nullptr,
-                         nullptr,  nullptr, nullptr};  // sensors: drivers TBD
-Sampler g_sampler(g_inputs);
-drivers::SdLogSink g_sink("ADRLOG00.BIN");
+drivers::SdLogSink g_sink;
 LogWriter g_writer(g_sink);
 IntervalTimerScheduler g_scheduler(g_clock);
-TriggerEngine g_trigger;
+NodeController g_ctrl;
+CalibrationStore g_cal;
+drivers::Rfm95Radio g_radio;  // stub until the SX127x driver is written
+NodeLink g_link;
 
-bool g_capturing = false;      // false = pre-trigger rolling; true = streaming
+#if defined(ADIS_FAKE_SENSORS)
+faketarget::FakeHighG g_fhg;
+faketarget::FakeImu g_fimu;
+faketarget::FakeBaro g_fbaro;
+faketarget::FakeLoadAdc g_fload(config::kLoadChannels);
+faketarget::FakeBattery g_battmon;
+#else
+drivers::BatteryAdc g_battmon(pins::kBatterySense);
+#endif
+PowerMonitor g_power(g_battmon, config::kLowBatteryVolts);
+
+Sampler::Inputs makeInputs() {
+  Sampler::Inputs in;
+  in.clock = &g_clock;
+  in.time = &g_time;
+#if defined(ADIS_FAKE_SENSORS)
+  if (config::kHasHighG) in.highg = &g_fhg;
+  if (config::kHasImu) in.imu = &g_fimu;
+  if (config::kHasBaro) in.baro = &g_fbaro;
+  if (config::kHasLoadAdc) in.load = &g_fload;
+#endif
+  return in;  // real sensor drivers are TBD -> null without the bench flag
+}
+Sampler g_sampler(makeInputs());
+
+// How much post-trigger data to pre-allocate for, beyond the pre-trigger window.
+constexpr float kPostTriggerSeconds = config::kPostTriggerSeconds;
+
 std::uint32_t g_last_flush_ms = 0;
 
-std::int64_t nowUtcUs() {
-  return static_cast<std::int64_t>(std::llround(g_time.toUtc(g_clock.ticks()) * 1.0e6));
+// SD write-latency instrumentation (diagnostic; logged as a type-4 record once
+// per flush — see docs/log-format.md). Sample timestamps cannot show write
+// latency (samples are stamped at acquisition in the ISR, not when they reach
+// the card), so we time the SD write bursts and the flush directly and log the
+// per-interval worst case for tools/adr_report.py to histogram.
+std::uint32_t g_wlat_max_us = 0;   // worst write burst since the last record
+std::uint16_t g_wlat_bursts = 0;   // write bursts counted in this interval
+void recordWriteBurst(std::uint32_t us) {
+  if (us > g_wlat_max_us) g_wlat_max_us = us;
+  if (g_wlat_bursts < 0xFFFFu) ++g_wlat_bursts;
 }
 
-class ConsoleHandler : public IConsoleHandler {
- public:
-  void onArm() override { g_trigger.arm(); }
-  void onDisarm() override { g_trigger.disarm(); }
-  void onManualMark() override { manual_mark_pending = true; }
-  void onStatus() override {
-    Serial.print(F("role="));
-    Serial.print(config::kRoleName);
-    Serial.print(F(" armed="));
-    Serial.print(g_trigger.armed() ? 1 : 0);
-    Serial.print(F(" capturing="));
-    Serial.print(g_capturing ? 1 : 0);
-    Serial.print(F(" samples="));
-    Serial.print(static_cast<unsigned long>(g_writer.sampleCount()));
-    Serial.print(F(" overruns="));
-    Serial.println(static_cast<unsigned long>(g_sampler.overruns()));
-  }
-  volatile bool manual_mark_pending = false;
+// --- EEPROM persistence (re-arm + next file index across a watchdog reset) ---
+struct PersistState {
+  std::uint32_t magic;
+  std::uint32_t next_index;
+  std::uint8_t armed;
 };
+constexpr std::uint32_t kPersistMagic = 0x41445231u;  // "ADR1"
+constexpr int kPersistAddr = 0;
+PersistState g_ps{kPersistMagic, 0, 0};
 
-ConsoleHandler g_handler;
-SerialConsole g_console(Serial, g_handler);
+void persist() { EEPROM.put(kPersistAddr, g_ps); }
+
+std::int64_t nowUtcUs() {
+  return static_cast<std::int64_t>(
+      std::llround(g_time.toUtc(g_clock.ticks()) * 1.0e6));
+}
 
 logfmt::HeaderInfo buildHeader() {
   logfmt::HeaderInfo h;
@@ -90,12 +143,15 @@ logfmt::HeaderInfo buildHeader() {
   h.role = ADIS_ROLE;
   h.row_rate_hz = config::kSampleRateHz;
   h.time_source = static_cast<std::uint8_t>(g_time.state());
-  h.calibration_in_use = false;  // set once the SD calibration file is loaded
+  h.calibration_in_use = g_cal.hasNodeId();
   h.start_utc_us = nowUtcUs();
   h.est_time_error_us =
       static_cast<std::int64_t>(std::llround(g_time.estErrorS() * 1.0e6));
-  // node_id comes from the SD calibration file (Rule 8); placeholder until then.
-  std::strncpy(h.node_id, config::kRoleName, logfmt::kNameLen);
+  const char* id = g_cal.hasNodeId() ? g_cal.nodeId() : config::kRoleName;
+  std::snprintf(h.node_id, sizeof h.node_id, "%s", id);  // safe copy + NUL
+  if (g_cal.hasNodeId())
+    std::snprintf(h.calibration_id, sizeof h.calibration_id, "%s",
+                  g_cal.nodeId());
   g_sampler.describeChannels(h);
   return h;
 }
@@ -109,6 +165,294 @@ std::uint64_t preallocBytes() {
          logfmt::kFooterSize;
 }
 
+// Apply a controller decision to the log/SD layer.
+void applyOutcome(const NodeOutcome& o) {
+  if (o.open_file) {
+    char name[16];
+    std::snprintf(name, sizeof name, "ADRLOG%02lu.BIN",
+                  static_cast<unsigned long>(o.file_index % 100u));
+    if (g_sink.openPath(name)) {
+      g_writer.begin(buildHeader(), preallocBytes());
+    }
+    g_wlat_max_us = 0;  // fresh write-latency accounting for the new file
+    g_wlat_bursts = 0;
+    g_ps.next_index = g_ctrl.nextFileIndex();
+    persist();
+  }
+  if (o.flush_pretrigger && g_writer.open()) g_sampler.flushPretrigger(g_writer);
+  if (o.write_trigger && g_writer.open()) {
+    g_writer.writeTrigger(
+        static_cast<std::int64_t>(std::llround(o.trigger.t_s * 1.0e6)),
+        static_cast<std::uint8_t>(o.trigger.source), 0, o.trigger.value);
+  }
+  if (o.close_file && g_writer.open()) {
+    g_writer.finish(nowUtcUs(), g_sampler.overruns());
+    g_sink.close();
+  }
+  if (o.persist_armed_changed) {
+    g_ps.armed = o.persist_armed_value ? 1u : 0u;
+    persist();
+  }
+}
+
+// Trigger feed: called by the Sampler for each drained sample while ARMED.
+struct TapCtx {
+  NodeOutcome outcome{};
+  bool valid = false;
+};
+void sampleTap(void* v, double t_s, float g, bool have_g, float kN,
+               bool have_kN) {
+  TapCtx* c = static_cast<TapCtx*>(v);
+  if (c->valid) return;  // already fired this batch
+  const NodeOutcome o = g_ctrl.onSample(t_s, g, have_g, kN, have_kN);
+  if (o.flush_pretrigger || o.write_trigger) {
+    c->outcome = o;
+    c->valid = true;
+  }
+}
+
+// Drain timebase state changes to the log + serial (Rule 6).
+void logTimeStateChanges() {
+  Timebase::StateChange ev[8];
+  const std::size_t n = g_time.drainStateChanges(ev, 8);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::int64_t e_us =
+        static_cast<std::int64_t>(std::llround(ev[i].est_err_s * 1.0e6));
+    if (g_writer.open()) {
+      g_writer.writeTimeState(
+          static_cast<std::int64_t>(std::llround(ev[i].utc_s * 1.0e6)),
+          static_cast<std::uint8_t>(ev[i].to),
+          static_cast<std::uint8_t>(g_time.source()), e_us);
+    }
+    Serial.print(F("timebase state="));
+    Serial.print(static_cast<int>(ev[i].to));
+    Serial.print(F(" est_err_us="));
+    Serial.println(static_cast<long>(e_us));
+  }
+}
+
+// --- radio control link (inert until the RFM95W driver is written) ---
+void handleRadio(const control::Packet& p) {
+  switch (p.command) {
+    case control::Command::Arm:
+      applyOutcome(g_ctrl.arm());
+      break;
+    case control::Command::Trigger:
+      applyOutcome(g_ctrl.onRadioTrigger(g_time.toUtc(g_clock.ticks())));
+      break;
+    case control::Command::Sync:
+      // Discipline the timebase to the Sync Master beacon (Rule 6).
+      g_time.onBeacon(g_clock.ticks(), static_cast<double>(p.epoch));
+      break;
+    case control::Command::Ping: {
+      control::NodeStatus st;
+      st.node = kNodeIndex;
+      st.state = static_cast<std::uint8_t>(g_ctrl.state());
+      long dv = std::lround(g_power.volts() * 10.0f);
+      if (dv < 0) dv = 0;
+      if (dv > 255) dv = 255;
+      st.battery_dV = static_cast<std::uint8_t>(dv);
+      st.time_q = static_cast<std::uint8_t>(g_time.source());
+      std::uint8_t reply[control::kWireSize];
+      const std::size_t n =
+          g_link.buildPingReply(p.sequence, st, reply, sizeof reply);
+      g_radio.send(reply, n);
+      break;
+    }
+    default:
+      break;  // PingReply is master-bound; ignored at a node
+  }
+}
+
+void serviceRadio() {
+  if (!g_radio.poll()) return;
+  std::uint8_t buf[control::kWireSize];
+  std::size_t len = 0;
+  while (g_radio.receive(buf, sizeof buf, len)) {
+    control::Packet pkt;
+    if (g_link.onFrame(buf, len, pkt)) handleRadio(pkt);
+  }
+}
+
+// --- status LED patterns (documented in docs/led-patterns.md) ---
+bool renderLed(LedPattern p, std::uint32_t ms) {
+  switch (p) {
+    case LedPattern::Armed:      return true;                       // steady on
+    case LedPattern::Logging:    return (ms / 100u) & 1u;           // fast 5 Hz
+    case LedPattern::Fault:      return (ms / 50u) & 1u;            // stutter 10 Hz
+    case LedPattern::LowBattery: return (ms % 2000u) < 60u;         // brief blip
+    case LedPattern::TimeLocked: {
+      const std::uint32_t t = ms % 1000u;                          // double blink
+      return (t < 90u) || (t >= 180u && t < 270u);
+    }
+    case LedPattern::Idle:
+    default:                     return (ms / 500u) & 1u;           // slow 1 Hz
+  }
+}
+
+// Raw ADC count for a load channel (for `cal zero`). The ADS1220 driver is not
+// written yet, so no live raw count is available; 0 until it is (Rule 11/12).
+std::int32_t latestRawCount(std::uint8_t /*ch*/) { return 0; }
+
+// --- console ---
+void printHelp(Stream& out) {
+  out.println(F("commands:"));
+  out.println(F("  help | status | role | version | selftest"));
+  out.println(F("  id <NAME> | arm | disarm | mark"));
+  out.println(F("  cal show | cal zero <ch> | cal set <ch> <kN_per_count>"));
+  out.println(F("  ls | dump <file>"));
+}
+
+void printSensors(Stream& out) {
+#if defined(ADIS_FAKE_SENSORS)
+  const char* tag = "FAKE";
+#else
+  const char* tag = "no-driver";
+#endif
+  if (config::kHasHighG) { out.print(F(" highg:")); out.print(tag); }
+  if (config::kHasImu)   { out.print(F(" imu:")); out.print(tag); }
+  if (config::kHasBaro)  { out.print(F(" baro:")); out.print(tag); }
+  if (config::kHasLoadAdc){ out.print(F(" load:")); out.print(tag); }
+}
+
+void printStatus(Stream& out) {
+  out.print(F("state=")); out.print(g_ctrl.stateName());
+  out.print(F(" role=")); out.print(config::kRoleName);
+  out.print(F(" time_src=")); out.print(static_cast<int>(g_time.source()));
+  out.print(F(" est_err_us="));
+  out.print(static_cast<long>(std::llround(g_time.estErrorS() * 1.0e6)));
+  out.print(F(" batt_v=")); out.print(g_power.volts(), 2);
+  out.print(F(" card_free_KiB="));
+  out.print(static_cast<unsigned long>(g_sink.freeBytes() / 1024u));
+  out.print(F(" overruns="));
+  out.print(static_cast<unsigned long>(g_sampler.overruns()));
+  out.print(F(" sensors:")); printSensors(out);
+  out.println();
+}
+
+void printCal(Stream& out) {
+  out.print(F("cal node_id="));
+  out.println(g_cal.hasNodeId() ? g_cal.nodeId() : "UNSET");
+  for (std::uint8_t c = 0; c < CalibrationStore::kChannels; ++c) {
+    out.print(F("  ch")); out.print(c);
+    out.print(F(" zero=")); out.print(static_cast<long>(g_cal.channel(c).zero_count));
+    out.print(F(" kN_per_count="));
+    out.println(g_cal.channel(c).kN_per_count, 8);
+  }
+}
+
+class ConsoleHandler : public IConsoleHandler {
+ public:
+  void onCommand(const ParsedCommand& pc, Stream& out) override {
+    switch (pc.cmd) {
+      case ConsoleCmd::Empty:
+        break;
+      case ConsoleCmd::Help:
+        printHelp(out);
+        break;
+      case ConsoleCmd::Version:
+        out.print(F("ADIS ADR firmware ")); out.print(kVersionString);
+        out.print(F(" role=")); out.println(config::kRoleName);
+        break;
+      case ConsoleCmd::Role:
+        out.print(F("role=")); out.println(config::kRoleName);
+        break;
+      case ConsoleCmd::Status:
+        printStatus(out);
+        break;
+      case ConsoleCmd::Id:
+        if (pc.text[0]) {
+          g_cal.setNodeId(pc.text);
+          out.print(F("id=")); out.println(g_cal.nodeId());
+        } else {
+          out.print(F("id="));
+          out.println(g_cal.hasNodeId() ? g_cal.nodeId() : "UNSET");
+        }
+        break;
+      case ConsoleCmd::Selftest:
+        out.print(F("selftest role=")); out.print(config::kRoleName);
+        out.print(F(" sensors:")); printSensors(out);
+        out.print(F(" card=")); out.print(g_sink.mounted() ? F("ok") : F("absent"));
+        out.print(F(" time_src=")); out.println(static_cast<int>(g_time.source()));
+        break;
+      case ConsoleCmd::Arm: {
+        const NodeOutcome o = g_ctrl.arm();
+        applyOutcome(o);
+        if (o.refusal != ArmRefusal::None) {
+          out.print(F("arm refused: "));
+          out.println(NodeController::refusalName(o.refusal));
+        } else {
+          out.print(F("armed, file ADRLOG"));
+          out.print(static_cast<unsigned long>(g_ctrl.currentFileIndex() % 100u));
+          out.println(F(".BIN"));
+        }
+        break;
+      }
+      case ConsoleCmd::Disarm:
+        applyOutcome(g_ctrl.disarm());
+        out.println(F("disarm"));
+        break;
+      case ConsoleCmd::Mark:
+        applyOutcome(g_ctrl.onManualMark(g_time.toUtc(g_clock.ticks())));
+        out.println(F("mark"));
+        break;
+      case ConsoleCmd::CalShow:
+        printCal(out);
+        break;
+      case ConsoleCmd::CalZero:
+        if (pc.channel >= 0 && pc.channel < CalibrationStore::kChannels) {
+          g_cal.setZeroCount(static_cast<std::uint8_t>(pc.channel),
+                             latestRawCount(static_cast<std::uint8_t>(pc.channel)));
+          out.print(F("cal zero ch")); out.println(pc.channel);
+        } else {
+          out.println(F("cal zero: bad channel"));
+        }
+        break;
+      case ConsoleCmd::CalSet:
+        if (pc.channel >= 0 && pc.channel < CalibrationStore::kChannels &&
+            pc.has_value) {
+          g_cal.setScale(static_cast<std::uint8_t>(pc.channel), pc.value);
+          out.print(F("cal set ch")); out.print(pc.channel);
+          out.print(F(" = ")); out.println(pc.value, 8);
+        } else {
+          out.println(F("cal set: bad channel/value"));
+        }
+        break;
+      case ConsoleCmd::Ls:
+        g_sink.listFiles(out);
+        break;
+      case ConsoleCmd::Dump: {
+        if (g_ctrl.offloadStart().refusal != ArmRefusal::None) {
+          out.println(F("dump refused: capture in progress"));
+          break;
+        }
+        g_scheduler.stop();  // pause sampling while offloading
+        if (!g_sink.dumpFile(pc.text, out)) out.println(F("dump: file not found"));
+        g_scheduler.start(config::kSampleRateHz, &g_sampler);
+        g_ctrl.offloadDone();
+        break;
+      }
+      case ConsoleCmd::Unknown:
+      default:
+        out.println(F("unknown command (try 'help')"));
+        break;
+    }
+  }
+};
+
+ConsoleHandler g_handler;
+SerialConsole g_console(Serial, g_handler);
+
+void loadCalibrationFromSd() {
+  char buf[1024];
+  const std::size_t n = g_sink.readFile("CALIB.TXT", buf, sizeof buf);
+  if (n == 0) return;
+  for (char* line = std::strtok(buf, "\r\n"); line;
+       line = std::strtok(nullptr, "\r\n")) {
+    g_cal.applyLine(line);
+  }
+}
+
 }  // namespace
 
 void setup() {
@@ -118,87 +462,109 @@ void setup() {
   Serial.begin(115200);
   g_console.begin();
 
+  // Restore the re-arm flag + next file index from EEPROM (survives a reset).
+  EEPROM.get(kPersistAddr, g_ps);
+  if (g_ps.magic != kPersistMagic) {
+    g_ps = PersistState{kPersistMagic, 0, 0};
+    persist();
+  }
+  g_ctrl.seedFileIndex(g_ps.next_index);
+
   // Placeholder timebase anchor (RTC fallback) until the GNSS PPS / Sync Master
   // beacon drivers feed g_time.onPpsEdge() / onBeacon() to discipline it.
   g_time.onRtc(g_clock.ticks(), 0.0);
 
+  // Bring up the card + sensors, load calibration, and tell the controller what
+  // it has to work with.
+  const bool card_ok = g_sink.begin();
+  g_ctrl.setCardReady(card_ok);
+  if (card_ok) loadCalibrationFromSd();
+
+  g_radio.begin();  // stub: returns not-ready until the SX127x driver is written
+
+#if defined(ADIS_FAKE_SENSORS)
   g_sampler.begin();
+  g_ctrl.setSensorsHealthy(true);   // on-target fakes are always "present"
+#else
+  g_sampler.begin();
+  g_ctrl.setSensorsHealthy(false);  // no sensor drivers yet -> cannot arm (Rule 11)
+#endif
 
-  // Open + pre-allocate the log and write the header on arm (Rule 7). begin()
-  // returns false without a card; the scheduler still runs so overruns/timing
-  // are observable on the bench.
-  if (g_sink.begin()) {
-    g_writer.begin(buildHeader(), preallocBytes());
-  }
+  g_ctrl.setTimeLocked(g_time.locked());
+  if (g_power.poll()) g_ctrl.setBatteryLow(g_power.low());
 
-  g_trigger.setConfig(TriggerConfig{config::kTrigGThresholdDefault,
-                                    config::kTrigKnThresholdDefault, true, true});
-  g_trigger.arm();
+  // Leave CONFIG. If we were armed/logging when a watchdog reset hit, re-arm
+  // onto a fresh file (a second, non-overlapping capture).
+  applyOutcome(g_ctrl.configComplete(/*rearm_requested=*/g_ps.armed != 0));
+
+  // Hardware watchdog: reset the board if loop() stalls past the timeout.
+  watchdogBegin(config::kWatchdogTimeoutMs);
 
   g_scheduler.start(config::kSampleRateHz, &g_sampler);  // hardware-timed (Rule 2)
   g_last_flush_ms = millis();
 }
 
-// Drain timebase state changes to the log and serial (Rule 6).
-void logTimeStateChanges() {
-  Timebase::StateChange ev[8];
-  const std::size_t n = g_time.drainStateChanges(ev, 8);
-  for (std::size_t i = 0; i < n; ++i) {
-    const std::int64_t t_us =
-        static_cast<std::int64_t>(std::llround(ev[i].utc_s * 1.0e6));
-    const std::int64_t e_us =
-        static_cast<std::int64_t>(std::llround(ev[i].est_err_s * 1.0e6));
-    if (g_writer.open()) {
-      g_writer.writeTimeState(t_us, static_cast<std::uint8_t>(ev[i].to),
-                              static_cast<std::uint8_t>(g_time.source()), e_us);
-    }
-    Serial.print(F("timebase state="));
-    Serial.print(static_cast<int>(ev[i].to));
-    Serial.print(F(" est_err_us="));
-    Serial.println(static_cast<long>(e_us));
-  }
-}
-
 void loop() {
   g_console.poll();
+  watchdogFeed();
+
+  // Battery: a low pack stops an in-progress capture cleanly (Rule: close file).
+  if (g_power.poll()) {
+    g_ctrl.setBatteryLow(g_power.low());
+    if (g_power.low() && g_ctrl.capturing()) applyOutcome(g_ctrl.disarm());
+  }
 
   // Advance the disciplined timebase and persist any state change (Rule 6).
   g_time.service(g_clock.ticks());
   logTimeStateChanges();
+  g_ctrl.setTimeLocked(g_time.locked());
 
-  if (!g_capturing) {
-    // Pre-trigger phase: roll samples through the history window (Rule 7).
-    g_sampler.drainToPretrigger();
+  serviceRadio();  // control link (inert until the RFM95W driver lands)
 
-    TriggerEvent ev;
-    bool fired = false;
-    if (g_handler.manual_mark_pending) {
-      g_handler.manual_mark_pending = false;
-      fired = g_trigger.onManual(g_time.toUtc(g_clock.ticks()), ev);
+  switch (g_ctrl.state()) {
+    case NodeState::Idle:
+    case NodeState::Config:
+    case NodeState::Armed: {
+      // Roll samples through the pre-trigger history; feed triggers while ARMED.
+      TapCtx ctx;
+      g_sampler.drainToPretrigger(sampleTap, &ctx);
+      if (ctx.valid) applyOutcome(ctx.outcome);  // trigger fired -> LOGGING
+      break;
     }
-    // TODO(after drivers expose per-sample values): feed onResultantG / onTensionKn.
-
-    if (fired && g_writer.open()) {
-      g_writer.writeTrigger(
-          static_cast<std::int64_t>(std::llround(ev.t_s * 1.0e6)),
-          static_cast<std::uint8_t>(ev.source), 0, ev.value);
-      g_sampler.flushPretrigger(g_writer);  // history, oldest first
-      g_capturing = true;
+    case NodeState::Logging: {
+      const std::uint64_t before = g_writer.sampleCount();
+      const std::uint32_t t0 = micros();
+      g_sampler.drainToWriter(g_writer);  // stream live samples (Rule 3)
+      if (g_writer.sampleCount() != before) recordWriteBurst(micros() - t0);
+      applyOutcome(g_ctrl.onTime(g_time.toUtc(g_clock.ticks())));  // post window?
+      break;
     }
-  } else {
-    // Post-trigger phase: stream live samples straight to the log (Rule 3).
-    g_sampler.drainToWriter(g_writer);
+    case NodeState::Post: {
+      const std::uint64_t before = g_writer.sampleCount();
+      const std::uint32_t t0 = micros();
+      g_sampler.drainToWriter(g_writer);   // drain the tail
+      if (g_writer.sampleCount() != before) recordWriteBurst(micros() - t0);
+      applyOutcome(g_ctrl.postDrained());  // footer + close -> IDLE
+      break;
+    }
+    case NodeState::Offload:
+      break;  // sampling paused during offload
   }
 
   // Flush ≈1 Hz so a power loss costs at most ~1 s of data (Rule 7).
   const std::uint32_t now_ms = millis();
   if (g_writer.open() && (now_ms - g_last_flush_ms) >= 1000u) {
     g_last_flush_ms = now_ms;
+    const std::uint32_t t0 = micros();
     g_writer.flush();
+    recordWriteBurst(micros() - t0);  // the flush is the heaviest SD write
+    // Log the interval's worst write burst so the bench report can histogram it.
+    g_writer.writeWriteLatency(nowUtcUs(), g_wlat_max_us, g_wlat_bursts);
+    g_wlat_max_us = 0;
+    g_wlat_bursts = 0;
   }
 
-  digitalWrite(pins::kStatusLed,
-               g_capturing ? HIGH : (((millis() / 500) & 1u) ? HIGH : LOW));
+  digitalWrite(pins::kStatusLed, renderLed(g_ctrl.led(), now_ms) ? HIGH : LOW);
 }
 
 #endif  // ADIS_ROLE != ADIS_ROLE_SYNCMASTER
