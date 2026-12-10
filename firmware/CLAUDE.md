@@ -140,14 +140,18 @@ one pre-existing `-Wformat-truncation` in `core/master_app.cpp:437`** (Sync Mast
 satellite/source count into a fixed field — benign because the inputs are bounded, but it keeps the
 gate from being clean and should be fixed). The sampling path and the timebase compile clean. The
 full test gate (`make test`) is
-**108/108 Unity host tests passing** across 17 suites (ring buffer, pre-trigger window, sample
+**124/124 Unity host tests passing** across 20 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
 trigger engine incl. debounce, binary log format + CRC-32, node
 state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
 parser, LoRa packet codec + link + roll-call/loss/inhibit/gating/airtime, **Sync Master app**
 (`test_syncmaster`), **radio-during-logging** (`test_radio_logging`), **5-channel data-ready
-cross-check** (`test_channel_sync`), ADS1220 command/register/decode helpers) **plus the host
+cross-check** (`test_channel_sync`), ADS1220 command/register/decode helpers, **typed-hex golden
+vectors** (`test_golden_vectors`: arm/trigger/sync + reply, byte-for-byte), **radio safety
+behaviours** (`test_radio_safety`: single-bit-flip rejection, valid-CRC-wrong-magic, replayed-arm,
+disarm-while-logging, hears-nothing-keeps-logging, node-transmit-inhibit), **spectrum/EIRP/PSD +
+beacon-latency guard** (`test_spectrum`)) **plus the host
 round-trip integration test**
 (`tools/test_roundtrip.py`: firmware-written file → `adr2csv.py` bit-exact for values and exact to
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
@@ -157,10 +161,16 @@ reports the measured rate — 2040 Hz fast, 1960 Hz slow) **plus the bench-repor
 (`tools/adr_report.py --selftest`: a synthesised capture is reported correctly and `adr2csv` skips
 the type-4 write-latency records).
 
-Measured (host, simulated radio) from the LoRa suite: a 14-byte control packet's time-on-air
-(SF7/BW125/CR4-5, preamble 8, explicit header, CRC on) is **46.336 ms**; arm / trigger / disarm each
-reach all 11 nodes under a 30 %-loss link within the retransmit budget (**11/11, 11/11, 11/11**); a
-corrupted packet never arms or triggers; two nodes disciplined to the same beacon agree to **1.0 µs**.
+Measured (host, simulated radio) from the LoRa suite: at the **500 kHz** default a 14-byte control
+packet's time-on-air (SF7/BW500/CR4-5, preamble 8, explicit header, CRC on) is **11.584 ms** and a
+22-byte reply **14.144 ms** (the formula is also anchored at BW125 = 46.336 ms); EIRP **15.5 dBm
+(35.5 mW)** and PSD **0.213 mW/3 kHz** are far under the ACMA 915-928 digital-modulation limits (1 W,
+25 mW/3 kHz), occupied band 919.65-920.15 MHz inside 915-928; arm / trigger / disarm each reach all
+11 nodes under a 30 %-loss link within the retransmit budget (**11/11, 11/11, 11/11**); a corrupted
+packet never arms or triggers; a single flipped bit, a valid-CRC-wrong-magic frame and a replayed
+(stale-sequence) arm are all rejected; two nodes disciplined to the same beacon agree to **1.0 µs**.
+The full byte-for-byte protocol, spectrum budget and sequence/inhibit/roll-call rules are written up
+in `docs/radio-protocol.md`.
 The radio-during-logging suite confirms that with the radio on its own bus (SPI1), an hour of
 beacon/roll-call traffic concurrent with 2000 Hz logging causes **zero late or missed samples and zero
 overruns**, whereas forcing both onto one bus does produce misses — i.e. the bus split is load-bearing,
@@ -260,7 +270,9 @@ firmware/
                      #   make_capture.cpp (generator), test_roundtrip.py, test_resample.py,
                      #   pins_from_csv.py + dump_pins.cpp + test_pins.py (pin/CSV cross-check)
   hardware/          # authoritative KiCad connection lists (ADR_carrier / SyncMaster .csv)
-  docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md
+  docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md,
+                     #   radio-protocol.md (LoRa control protocol: wire layout, CRC, sequence rules,
+                     #   transmit inhibit, spectrum/EIRP/PSD, beacon latency, roll-call)
 ```
 `core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
 `app/` and `drivers/` are Teensy-only. The sample type and ring capacity are chosen at compile time
@@ -316,10 +328,19 @@ from the role flag.
   lost `SyncMaster.ino` (Rule 10); this must be reconciled byte-for-byte, both ends together, once it
   is restored. (`app/radio_protocol` and the old `hal::ControlPacket` were removed; the codec now
   lives in `core/`.)
-- **LoRa radio parameters** (`config.h`: `kLoraFrequencyHz` 919.9 MHz, `kLoraTxPowerDbm` 14,
-  `kLoraDutyCyclePercent` 1, `kLoraBeaconPeriodMs` 1000) are placeholders set to stay within the
-  **Australian 915 MHz class licence (ACMA LIPD)** — confirm the band edges, power and duty-cycle
-  limits against the current determination before transmitting.
+- **LoRa radio parameters** (`config.h`: `kLoraFrequencyHz` 919.9 MHz, `kLoraBandwidthHz` **500 kHz**,
+  `kLoraTxPowerDbm` 14, `kLoraAntennaGainDbi` 2.0 / `kLoraCableLossDb` 0.5 **placeholders**,
+  `kLoraDutyCyclePercent` 1, `kLoraBeaconPeriodMs` 1000) are all marked `UNCONFIRMED - ACMA LIPD` —
+  confirm band edges, power, antenna gain and any duty limit against the current determination (and any
+  Defence frequency clearance) before transmitting. Computed from these values (`test_spectrum`,
+  `docs/radio-protocol.md`): EIRP 15.5 dBm (35.5 mW) ≪ 1 W, PSD 0.213 mW/3 kHz ≪ 25 mW/3 kHz, occupied
+  919.65-920.15 MHz inside 915-928 — well within the ACMA 915-928 **digital-modulation** rows.
+  **Finding:** the 1 Hz SYNC beacon is ~1.158 % duty at 500 kHz, which exceeds the self-imposed
+  `kLoraDutyCyclePercent = 1`; the 915-928 digital-modulation rows impose **no** mandatory duty limit,
+  so the 1 % is advisory — raise it or slow the beacon if a hard duty budget is imposed. The 500 kHz
+  default (was 125 kHz) trades ~6 dB link budget for ~4× lower airtime/duty and lower PSD; re-evaluate
+  range on the bench. The 14-byte command layout is still a reconstruction (Rule 10); `test_golden_vectors`
+  pins the exact wire bytes both ends must agree on.
 - **`drivers/rfm95_radio`** is a stub (no SX127x register init). **`app/node_watchdog`** programs
   WDOG1 from the framework `imxrt.h` register map but has **not been run on hardware** this session;
   its timing is host-modelled by `core/watchdog.h` only. **`drivers/battery_adc`** uses `analogRead`
@@ -383,6 +404,26 @@ from the role flag.
 - **Pre-existing build warning.** `core/master_app.cpp:437` emits `-Wformat-truncation` on this
   toolchain (Sync Master OLED `%d`); benign (bounded inputs) but the gate is not clean until it is
   fixed.
+
+### Radio-protocol verification findings (carry forward)
+- **Node transmit inhibit added (was a gap).** Before this pass only the Sync Master had a transmit
+  inhibit; the node's reply path (`serviceReplyQueue` → `g_radio.send`) had none, so a node could
+  transmit in/near an aircraft. `NodeLink` now owns a transmit inhibit (default **INHIBITED**),
+  `NodeLink::transmit()` is the single choke (checks the flag, hands bytes to `hal::IRadio` only when
+  enabled), `src/main.cpp` persists it in EEPROM (so a watchdog restart does not clear it) and lifts it
+  only once a valid master command is heard. Receive is never gated. Proven by `test_radio_safety`
+  (`test_node_transmitter_inhibited_by_default_no_hal_send`). The EEPROM persist itself is **UNVERIFIED
+  on hardware** (same status as the re-arm flag). The EEPROM record magic was bumped `ADR1`→`ADR2` for
+  the layout change, so an upgraded board re-inits to the safe default (transmitter inhibited).
+- **Beacon latency models airtime only.** `kBeaconRadioLatencyS = kLoraAirtimeS` (now 11.584 ms at
+  BW500), asserted equal by `test_spectrum`. The radio's fixed TX/RX processing delay (PA ramp, FIFO,
+  interrupt latency) is **not** included and must be measured on the bench and folded in before flight.
+- **Bandwidth default moved 125 kHz → 500 kHz** for lower PSD/airtime/duty (item 6). This changed the
+  computed `kLoraAirtimeMs` (46.336 → 11.584 ms); `test_radio`'s airtime test was updated to pin the
+  formula at BOTH BW125 (46.336) and BW500 (11.584) and to check the config constant against the
+  formula at the *configured* bandwidth (not weakened — strengthened). Range impact UNVERIFIED on bench.
+- **Self-imposed 1 % duty is exceeded by the 1 Hz beacon** (~1.158 % at BW500); ACMA 915-928
+  digital-modulation imposes no duty limit, so this is advisory (see the LoRa parameters UNVERIFIED item).
 
 ## Open questions (resolve before writing drivers / freezing the log format)
 1. **Reference files** — the connection lists are **restored** (`hardware/*.csv`, board_pins reconciled

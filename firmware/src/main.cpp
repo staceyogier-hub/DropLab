@@ -150,15 +150,20 @@ void recordWriteBurst(std::uint32_t us) {
   if (g_wlat_bursts < 0xFFFFu) ++g_wlat_bursts;
 }
 
-// --- EEPROM persistence (re-arm + next file index across a watchdog reset) ---
+// --- EEPROM persistence (re-arm + next file index + radio inhibit across a
+// watchdog reset). tx_inhibit is stored so a watchdog restart does NOT silently
+// re-enable the node transmitter; a blank EEPROM defaults it to 1 (INHIBITED). --
 struct PersistState {
   std::uint32_t magic;
   std::uint32_t next_index;
   std::uint8_t armed;
+  std::uint8_t tx_inhibit;  // 1 = node transmitter inhibited (safe power-up default)
 };
-constexpr std::uint32_t kPersistMagic = 0x41445231u;  // "ADR1"
+// Magic bumped "ADR1"->"ADR2" with the layout change, so a board carrying the old
+// 3-field record re-initialises to the safe defaults (transmitter INHIBITED).
+constexpr std::uint32_t kPersistMagic = 0x41445232u;  // "ADR2"
 constexpr int kPersistAddr = 0;
-PersistState g_ps{kPersistMagic, 0, 0};
+PersistState g_ps{kPersistMagic, 0, 0, 1};  // tx_inhibit = 1 (INHIBITED) by default
 
 void persist() { EEPROM.put(kPersistAddr, g_ps); }
 
@@ -291,6 +296,16 @@ void setIdField(char* dst, std::size_t cap, const char* src) {
 }
 
 void handleRadio(const control::Packet& p) {
+  // Hearing a VALID master command (this frame already passed onFrame's magic +
+  // CRC + new-sequence checks) is the node's evidence that the master's radio is
+  // on — i.e. the operator is clear of the aircraft — so lift the transmit
+  // inhibit and persist it, once. Until then the node has been receiving but
+  // staying radio-silent (the power-up safe default).
+  if (g_link.transmitInhibited()) {
+    g_link.setTransmitInhibit(false);
+    g_ps.tx_inhibit = 0;
+    persist();
+  }
   switch (p.command) {
     case control::Command::Arm:
       applyOutcome(g_ctrl.arm());
@@ -344,11 +359,14 @@ void serviceRadio() {
 }
 
 // Transmit a queued PING reply once its slot has arrived (non-blocking; the
-// subtraction is wrap-safe for the 32-bit millis() counter).
+// subtraction is wrap-safe for the 32-bit millis() counter). The send goes
+// through NodeLink::transmit — the SINGLE node transmit choke — so a frame is
+// handed to the radio HAL only when the transmitter is not inhibited. The queue
+// is cleared either way (a dropped reply is not retried; the master re-PINGs).
 void serviceReplyQueue() {
   if (!g_reply_pending) return;
   if (static_cast<std::int32_t>(millis() - g_reply_at_ms) < 0) return;
-  g_radio.send(g_reply_buf, g_reply_len);
+  g_link.transmit(g_radio, g_reply_buf, g_reply_len);  // no-op while inhibited
   g_reply_pending = false;
 }
 
@@ -570,13 +588,20 @@ void setup() {
   Serial.begin(115200);
   g_console.begin();
 
-  // Restore the re-arm flag + next file index from EEPROM (survives a reset).
+  // Restore the re-arm flag + next file index + radio inhibit from EEPROM
+  // (survives a reset). A blank/old record re-inits to the safe default, which
+  // leaves the node transmitter INHIBITED.
   EEPROM.get(kPersistAddr, g_ps);
   if (g_ps.magic != kPersistMagic) {
-    g_ps = PersistState{kPersistMagic, 0, 0};
+    g_ps = PersistState{kPersistMagic, 0, 0, 1};  // tx_inhibit = 1 (INHIBITED)
     persist();
   }
   g_ctrl.seedFileIndex(g_ps.next_index);
+  // The node powers up (and watchdog-reboots) with its transmitter in the STORED
+  // inhibit state. Default is INHIBITED: it will not answer a PING until it has
+  // heard a valid master command (handleRadio lifts the inhibit) — so a node
+  // powered in/near the aircraft, where the master is RADIO OFF, stays silent.
+  g_link.setTransmitInhibit(g_ps.tx_inhibit != 0);
 
   // Placeholder timebase anchor (RTC fallback) until the GNSS PPS / Sync Master
   // beacon drivers feed g_time.onPpsEdge() / onBeacon() to discipline it.

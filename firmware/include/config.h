@@ -98,24 +98,47 @@ constexpr const char* kRoleName = "SYNCMASTER";
 // Radiocommunications (Low Interference Potential Devices) Class Licence for the
 // 915-928 MHz band (ACMA) AND any Defence frequency clearance for the trial
 // before transmitting. These are conservative starting values, not legal advice.
-constexpr std::uint32_t kLoraFrequencyHz = 919'900'000;  // within 915-928 MHz
-constexpr std::uint32_t kLoraBandwidthHz = 125'000;      // 125 kHz
+// Fixed channel. Centre 919.9 MHz with a 500 kHz occupied bandwidth spans
+// 919.65-920.15 MHz, well inside the 915-928 MHz band edges (>0.6 MHz margin
+// each side). UNCONFIRMED - ACMA LIPD.
+constexpr std::uint32_t kLoraFrequencyHz = 919'900'000;  // fixed channel in 915-928
+// 500 kHz: a wider bandwidth spreads the same power over more spectrum (lower
+// PSD, mW/3kHz) and cuts time-on-air ~4x vs 125 kHz (lower duty, lower collision
+// risk on a one-master many-node link). Trade-off: ~6 dB less link budget than
+// 125 kHz, i.e. shorter range / less margin — acceptable for a drop-zone control
+// link, re-evaluate on the bench. Occupied BW ~= this value; keep it inside the
+// band edges at the chosen centre. UNCONFIRMED - ACMA LIPD.
+constexpr std::uint32_t kLoraBandwidthHz = 500'000;      // 500 kHz occupied
 constexpr std::uint8_t kLoraSpreadingFactor = 7;         // SF7
 constexpr std::uint8_t kLoraCodingRateDenom = 5;         // 4/5 (the "CR+4" = 5)
 constexpr std::uint8_t kLoraPreambleSymbols = 8;
 constexpr bool kLoraExplicitHeader = true;
 constexpr bool kLoraCrcOn = true;
-constexpr bool kLoraLowDataRateOpt = false;              // not needed at SF7/125k
-// TX power set so radiated power stays under 1 W EIRP and under 25 mW in any
-// 3 kHz (PSD limit). 14 dBm = 25 mW conducted is a conservative start; CONFIRM
-// against the class licence and the fitted antenna gain. UNVERIFIED.
+constexpr bool kLoraLowDataRateOpt = false;              // not needed at SF7/500k
+// TX power (conducted, at the SX1276 PA). EIRP = this + antenna gain - cable loss
+// must stay <= 30 dBm (1 W) and the PSD <= 25 mW in any 3 kHz for the 915-928
+// digital-modulation class-licence rows. 14 dBm (~25 mW) conducted + 2 dBi gives
+// ~16 dBm (~40 mW) EIRP — far under 1 W; see docs/radio-protocol.md for the full
+// sum. CONFIRM against the class licence and the fitted antenna. UNCONFIRMED -
+// ACMA LIPD.
 constexpr std::int8_t kLoraTxPowerDbm = 14;
-constexpr std::uint8_t kLoraDutyCyclePercent = 1;        // CONFIRM any duty limit
+// Fitted-antenna gain and feed loss, for the EIRP / PSD sum. Placeholder values
+// for a small 915 MHz whip + short pigtail; measure the real figures on the
+// built unit. UNCONFIRMED - ACMA LIPD.
+constexpr float kLoraAntennaGainDbi = 2.0f;
+constexpr float kLoraCableLossDb = 0.5f;
+// Self-imposed courtesy duty cap. NOTE: the ACMA LIPD 915-928 digital-modulation
+// rows set EIRP + PSD limits but NO mandatory duty-cycle limit, so this is
+// advisory, not a licence requirement. The 1 Hz SYNC beacon alone is ~1.16 %
+// at 500 kHz (one 11.584 ms packet per second), which EXCEEDS 1 %; raise this
+// cap or slow the beacon if a hard duty budget is imposed. UNCONFIRMED - ACMA LIPD.
+constexpr std::uint8_t kLoraDutyCyclePercent = 1;
 constexpr std::uint32_t kLoraBeaconPeriodMs = 1000;      // 1 Hz sync beacon
 
 // Airtime for the 14-byte control packet at the settings above (computed, not
 // guessed — core/lora_airtime.h). The node subtracts it on receive to recover
-// the transmit instant. ~46.3 ms at SF7 / BW125 / CR4-5, 14-byte payload.
+// the transmit instant. ~11.584 ms at SF7 / BW500 / CR4-5, 14-byte payload
+// (was ~46.3 ms at BW125). This value tracks kLoraBandwidthHz automatically.
 constexpr double kLoraAirtimeMs = lora::timeOnAirMs(
     kLoraSpreadingFactor, static_cast<double>(kLoraBandwidthHz),
     kLoraCodingRateDenom, /*payload_bytes=*/14, kLoraPreambleSymbols,
@@ -171,7 +194,8 @@ constexpr const char* kExpectedNodeIds[kExpectedNodeCount] = {
     "ADR-07", "ADR-08", "ADR-09", "ADR-10", "ADR-11"};
 // Each node answers a PING in a slot derived from its index in kExpectedNodeIds
 // so the replies do not collide. The slot must exceed one reply's airtime
-// (~57 ms for the 22-byte 0xAE packet) plus turnaround; UNVERIFIED on hardware.
+// (~14.1 ms for the 22-byte 0xAE packet at SF7/BW500; was ~57 ms at BW125) plus
+// turnaround; 100 ms leaves comfortable margin. UNVERIFIED on hardware.
 constexpr std::uint32_t kReplySlotMs = 100;
 
 // --- Sync Master console application (role SYNCMASTER) ---

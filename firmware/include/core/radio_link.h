@@ -40,11 +40,37 @@ class NodeLink {
   // Process a received COMMAND frame (0xAD). Returns true and fills `pkt` only if
   // it is well-formed (magic + CRC-16) AND its sequence is newer than the last
   // accepted one. Bad-CRC, wrong-magic and duplicate/stale frames return false.
+  // RECEIVE is NEVER gated by the transmit inhibit: a node must keep hearing the
+  // master (arm/trigger/sync/disarm) even while its own transmitter is off.
   bool onFrame(const std::uint8_t* buf, std::size_t len, control::Packet& pkt);
 
-  // Build this node's 0xAE reply (identity + housekeeping).
+  // Build this node's 0xAE reply (identity + housekeeping) into `out`. This only
+  // SERIALISES; it does not transmit and is not gated by the inhibit (so the node
+  // may prepare a reply while still inhibited). The actual send is transmit().
   std::size_t buildReply(const control::NodeReply& r, std::uint8_t* out,
                          std::size_t out_cap) const;
+
+  // --- node transmit inhibit (safety: silent in / near aircraft) ---
+  // The node powers up INHIBITED (transmitter off) and stays silent until it is
+  // explicitly enabled. main.cpp restores the stored inhibit from EEPROM at boot
+  // (so a watchdog restart does not clear it) and lifts it only once a VALID
+  // master command has been heard (proof the master's radio is on, i.e. the
+  // operator is clear of the aircraft). RECEIVE is unaffected (see onFrame).
+  void setTransmitInhibit(bool on) { tx_inhibit_ = on; }
+  bool transmitInhibited() const { return tx_inhibit_; }
+
+  // THE single node transmit choke: every node transmission passes through here,
+  // and the inhibit flag is checked HERE. Hands `frame` to the radio HAL ONLY
+  // when transmit is not inhibited (and the frame is non-empty); returns true iff
+  // the frame was actually sent. Templated on the radio so core/ keeps no HAL
+  // dependency; `Radio` only needs `bool send(const uint8_t*, size_t)` (hal::IRadio
+  // and the test fake both satisfy it). While inhibited NOTHING reaches the HAL.
+  template <class Radio>
+  bool transmit(Radio& radio, const std::uint8_t* frame, std::size_t len) const {
+    if (tx_inhibit_) return false;  // inhibited: no byte reaches the radio HAL
+    if (frame == nullptr || len == 0) return false;
+    return radio.send(frame, len);
+  }
 
   bool haveSeen() const { return have_last_; }
   std::uint16_t lastSequence() const { return last_seq_; }
@@ -56,6 +82,7 @@ class NodeLink {
  private:
   bool have_last_ = false;
   std::uint16_t last_seq_ = 0;
+  bool tx_inhibit_ = true;  // power-up default: INHIBITED (transmitter off)
 };
 
 class MasterLink {

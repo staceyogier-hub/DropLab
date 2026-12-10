@@ -351,11 +351,21 @@ void test_arm_trigger_disarm_under_30pct_loss() {
 // --- airtime figure ---------------------------------------------------------
 
 void test_airtime_figure() {
-  const double t = lora::timeOnAirMs(7, 125000.0, 5, 14, 8, true, true, false);
-  std::printf("control-packet airtime (SF7/BW125/CR4-5, 14 B) = %.3f ms\n", t);
-  TEST_ASSERT_FLOAT_WITHIN(0.01f, 46.336f, static_cast<float>(t));
-  TEST_ASSERT_FLOAT_WITHIN(0.01f, static_cast<float>(config::kLoraAirtimeMs),
-                           static_cast<float>(t));
+  // Fixed formula anchors (Semtech AN1200.13), 14-byte control packet, SF7/CR4-5,
+  // preamble 8, explicit header, CRC on: 46.336 ms at BW125, 11.584 ms at BW500.
+  const double t125 = lora::timeOnAirMs(7, 125000.0, 5, 14, 8, true, true, false);
+  const double t500 = lora::timeOnAirMs(7, 500000.0, 5, 14, 8, true, true, false);
+  std::printf("control-packet airtime: BW125=%.3f ms  BW500=%.3f ms\n", t125, t500);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 46.336f, static_cast<float>(t125));
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 11.584f, static_cast<float>(t500));
+  // The configured airtime constant must equal the formula evaluated at the
+  // CONFIGURED parameters, so it stays correct when the bandwidth default moves.
+  const double tcfg = lora::timeOnAirMs(
+      config::kLoraSpreadingFactor, static_cast<double>(config::kLoraBandwidthHz),
+      config::kLoraCodingRateDenom, 14, config::kLoraPreambleSymbols,
+      config::kLoraExplicitHeader, config::kLoraCrcOn, config::kLoraLowDataRateOpt);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, static_cast<float>(tcfg),
+                           static_cast<float>(config::kLoraAirtimeMs));
 }
 
 // --- two nodes agree on beacon time (double epoch) --------------------------

@@ -366,6 +366,63 @@ void test_expect_sets_required_count() {
   TEST_ASSERT_TRUE(app.armed());
 }
 
+// Roll-call: a PARTIAL answer must (a) show exactly which expected nodes have
+// not answered, and (b) never let the console arm ("all armed") — only a logged
+// override gets past a silent node. Here nodes 0,1,3 of an expected 5 answer, so
+// 2 and 4 are missing (a gap, not just a short prefix).
+void test_rollcall_lists_missing_nodes_and_blocks_all_armed() {
+  MasterLink link;
+  FakeTx tx;
+  FakeEvents ev;
+  FakeOut out;
+  MasterController app(link, tx, ev);
+  app.tick(okStatus(), 0);
+  app.onConsoleLine("expect 5", out);
+
+  // Feed replies for indices 0, 1, 3 only (2 and 4 stay silent).
+  NodeLink node;
+  const std::uint8_t present[] = {0, 1, 3};
+  for (std::uint8_t i : present) {
+    control::NodeReply r;
+    std::snprintf(r.node_id, sizeof r.node_id, "%s", config::kExpectedNodeIds[i]);
+    r.state = 1;
+    r.battery_dV = 40;
+    r.time_source = 3;
+    std::uint8_t buf[control::kReplyWireSize];
+    const std::size_t len = node.buildReply(r, buf, sizeof buf);
+    app.recvReply(buf, len, 1000 + i);
+  }
+  TEST_ASSERT_EQUAL_UINT8(3, link.seenCount());
+  TEST_ASSERT_FALSE(link.allExpectedSeen());  // partial -> not all seen
+
+  // `nodes` must show each present id as HEARD and each silent id as "-----".
+  out.clear();
+  app.onConsoleLine("nodes", out);
+  auto lineFor = [&](const char* id) -> const std::string* {
+    for (const auto& l : out.lines)
+      if (l.find(id) != std::string::npos) return &l;
+    return nullptr;
+  };
+  const std::string* l1 = lineFor("ADR-01");
+  const std::string* l3 = lineFor("ADR-03");  // index 2, silent
+  const std::string* l5 = lineFor("ADR-05");  // index 4, silent
+  TEST_ASSERT_NOT_NULL(l1);
+  TEST_ASSERT_NOT_NULL(l3);
+  TEST_ASSERT_NOT_NULL(l5);
+  TEST_ASSERT_TRUE(l1->find("HEARD") != std::string::npos);   // answered
+  TEST_ASSERT_TRUE(l3->find("-----") != std::string::npos);   // not answered
+  TEST_ASSERT_TRUE(l5->find("-----") != std::string::npos);   // not answered
+
+  // Arming on a partial roll-call is refused (never "all armed"); the refusal
+  // names the shortfall.
+  tx.clear();
+  out.clear();
+  app.onConsoleLine("arm confirm", out);
+  TEST_ASSERT_FALSE(app.armed());
+  TEST_ASSERT_EQUAL_UINT(0, tx.count());
+  TEST_ASSERT_TRUE(out.contains("3/5"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_boot_safe_radio_off);
@@ -381,5 +438,6 @@ int main(int, char**) {
   RUN_TEST(test_event_log_records);
   RUN_TEST(test_display_lines_and_fault_invert);
   RUN_TEST(test_expect_sets_required_count);
+  RUN_TEST(test_rollcall_lists_missing_nodes_and_blocks_all_armed);
   return UNITY_END();
 }
