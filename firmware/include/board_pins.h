@@ -27,11 +27,21 @@ namespace pins {
 //      beacon / roll-call traffic run without delaying or dropping a sample.
 // Each device still sets the SPI mode per transaction (the ADS1220 needs mode 1).
 
+// Primary SPI bus data pins (Teensy 4.1 core defaults for the SPI object). Named
+// here so the CSV cross-check (tools/test_pins.py) can verify them against the
+// connection list; the SPI object already uses these pins, so no explicit
+// setMOSI/setSCK/setMISO call is needed for the primary bus.
+constexpr std::uint8_t kSpiMosi = 11;
+constexpr std::uint8_t kSpiMiso = 12;
+constexpr std::uint8_t kSpiSck = 13;
+
 // ADXL375 high-g accelerometer (SPI)
 constexpr std::uint8_t kHighGCs = 10;
+constexpr std::uint8_t kHighGInt = 6;   // ADXL_INT1 data-ready (for the TBD driver)
 
 // ISM330DHCX IMU (SPI)
 constexpr std::uint8_t kImuCs = 9;
+constexpr std::uint8_t kImuInt = 7;     // IMU_INT1 data-ready (for the TBD driver)
 
 // RFM95W LoRa radio (SPI1) — CONTROL LINK ONLY (arm/trigger/sync/ping/reply).
 // MISO1 is pin 39 on the Teensy 4.1 and must be selected with SPI1.setMISO(39).
@@ -74,21 +84,35 @@ constexpr std::uint32_t kGnssBaud = 38400;
 // --- Misc ---
 constexpr std::uint8_t kStatusLed = 2;
 constexpr std::uint8_t kBatterySense = 22;  // A8 / pin 22, 2:1 divider, 1S2P 18650
+// Wired trigger INPUT from the Sync Master's open-drain TRIG_OUT (net TRIG_IN).
+// Active-low; configured INPUT_PULLUP so it idles HIGH when nothing is plugged in.
+constexpr std::uint8_t kTrigIn = 3;
 
 // SD card: Teensy 4.1 built-in SDIO socket (SdFat BUILTIN_SDCARD) — no pin here.
 
 // --- Sync Master console board (role SYNCMASTER; a separate unit) ---
-// The Sync Master is the airboss console. It shares the carrier's radio (SPI1),
-// GNSS (Serial1 + PPS 5), OLED (I2C 18/19), battery sense (22) and SD socket, but
-// has its own LED + buttons + wired trigger output. The status LED moves OFF the
-// reference's pin 13 (which is the SPI SCK) to pin 4 so it cannot fight the clock.
+// The Sync Master is the airboss console. It shares the GNSS (Serial1 + PPS 5),
+// OLED (I2C 18/19), battery sense (22) and SD socket with the carrier, and the
+// radio's CONTROL pins (CS 38 / INT 37 / RST 36). It has its own LED + buttons +
+// wired trigger output. Two things differ from the ADR carrier, per
+// SyncMaster_connections.csv:
+//   * the RFM95W DATA bus is the PRIMARY SPI (MOSI 11 / MISO 12 / SCK 13), NOT
+//     SPI1 — the console has no sampled-sensor bus to keep clear, so the radio
+//     uses the default SPI pins;
+//   * the status LED moves OFF pin 13 (the SPI SCK the radio now drives) to
+//     pin 4 so it cannot fight the clock.
 // Buttons are active-low with internal pull-ups; the wired trigger output is an
-// open-drain pulse (idle released/high, asserted low). Pin choices UNVERIFIED.
+// open-drain pulse (idle released/high, asserted low).
 namespace master {
-constexpr std::uint8_t kStatusLed = 4;       // moved off SPI SCK (reference pin 13)
+constexpr std::uint8_t kStatusLed = 4;       // moved off SPI SCK (pin 13)
 constexpr std::uint8_t kTriggerOut = 6;      // open-drain wired trigger pulse
 constexpr std::uint8_t kArmButton = 2;       // active-low, INPUT_PULLUP
 constexpr std::uint8_t kTriggerButton = 3;   // active-low, INPUT_PULLUP
+// RFM95W on the PRIMARY SPI bus (NOT SPI1). CS/INT/RST are the shared pins
+// pins::kRadioCs / kRadioInt / kRadioRst (38 / 37 / 36).
+constexpr std::uint8_t kRadioMosi = 11;
+constexpr std::uint8_t kRadioMiso = 12;
+constexpr std::uint8_t kRadioSck = 13;
 }  // namespace master
 
 }  // namespace pins

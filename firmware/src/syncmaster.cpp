@@ -7,10 +7,11 @@
 // inhibit (console `radio off` or a both-button hold -> RADIO OFF), the roll-call,
 // the SD event log and the 4-line fault-inverting display — lives in the
 // framework-free, host-tested MasterController (core/master_app.h). This file is
-// only the hardware wiring: clock, timebase, radio (SPI1), SD event log, OLED,
-// battery, buttons, status LED and the open-drain wired trigger output.
+// only the hardware wiring: clock, timebase, radio (primary SPI on this board),
+// SD event log, OLED, battery, buttons, status LED and the open-drain wired
+// trigger output.
 //
-// SKELETON boundaries (Rule 11): the RFM95W (drivers/rfm95_radio, SPI1) and the
+// SKELETON boundaries (Rule 11): the RFM95W (drivers/rfm95_radio, primary SPI)
 // SSD1306 OLED (drivers/ssd1306_display) are stubs until their register/library
 // init is written, and the GNSS PPS plumbing is not yet feeding the timebase, so
 // the console/state-machine/log all work but the radio is inert and the panel is
@@ -48,7 +49,9 @@ using namespace adis;
 // --- hardware + core objects ---
 TeensyClock g_clock;
 Timebase g_time;  // disciplined to the Sync Master's own GNSS PPS (Rule 6)
-drivers::Rfm95Radio g_radio;       // SPI1, main-loop only (stub until SX127x init)
+// RFM95W on the PRIMARY SPI bus on this board (MOSI 11 / MISO 12 / SCK 13). The
+// primary-bus default MISO is already pin 12, so no setMISO is needed (-1).
+drivers::Rfm95Radio g_radio(SPI, pins::kRadioCs, pins::kRadioRst, pins::kRadioInt);
 drivers::SdLogSink g_sink;         // SD event log (EVENTS.TXT)
 drivers::Ssd1306Display g_display; // 128x64 OLED (stub until the driver is written)
 drivers::BatteryAdc g_battmon(pins::kBatterySense);
@@ -173,7 +176,11 @@ void setup() {
   g_time.onRtc(g_clock.ticks(), 0.0);
 
   g_sink.begin();     // mount the SD card for the event log (EVENTS.TXT)
-  g_radio.begin();    // SPI1 radio stub (SX127x init outstanding)
+  // Single talker at reset: deselect the radio (the only SPI device on this
+  // board) before SPI.begin() runs inside g_radio.begin().
+  pinMode(pins::kRadioCs, OUTPUT);
+  digitalWrite(pins::kRadioCs, HIGH);
+  g_radio.begin();    // primary-SPI radio stub (SX127x init outstanding)
   g_display.begin();  // OLED stub (SSD1306 init outstanding)
 
   // Boot SAFE: IDLE with the radio inhibited. A watchdog reboot therefore never
@@ -196,7 +203,7 @@ void loop() {
   g_time.service(g_clock.ticks());
   g_app.tick(readStatus(), now);
 
-  serviceRadio();            // receive node replies (SPI1, main loop)
+  serviceRadio();            // receive node replies (primary SPI, main loop)
   g_app.serviceBeacon(now);  // 1 Hz sync beacon when enabled + UTC valid
 
   const bool arm_down = (digitalRead(pins::master::kArmButton) == LOW);

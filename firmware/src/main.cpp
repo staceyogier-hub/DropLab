@@ -87,7 +87,10 @@ IntervalTimerScheduler g_scheduler(g_clock);
 #endif
 NodeController g_ctrl;
 CalibrationStore g_cal;
-drivers::Rfm95Radio g_radio;  // stub until the SX127x driver is written
+// RFM95W on SPI1 (its own bus, main-loop only). MISO1 must be moved to pin 39
+// (the SPI1 default MISO1 is pin 1, the GNSS serial pin). Stub until SX127x init.
+drivers::Rfm95Radio g_radio(SPI1, pins::kRadioCs, pins::kRadioRst,
+                            pins::kRadioInt, pins::kRadioMiso1);
 NodeLink g_link;
 
 #if defined(ADIS_FAKE_SENSORS)
@@ -277,6 +280,16 @@ const char* nodeRollCallId() {
   return g_cal.hasNodeId() ? g_cal.nodeId() : config::kExpectedNodeIds[kNodeIndex];
 }
 
+// Bounded, always-NUL-terminating copy into a fixed wire field. Same result as
+// snprintf(dst, cap, "%s", src) but without the -Wformat-truncation diagnostic
+// snprintf raises for a variable-length id (a calibration node id) copied into
+// the shorter on-wire field — the truncation is intended and safe.
+void setIdField(char* dst, std::size_t cap, const char* src) {
+  std::size_t i = 0;
+  for (; src && src[i] != '\0' && i + 1 < cap; ++i) dst[i] = src[i];
+  if (cap > 0) dst[i] = '\0';
+}
+
 void handleRadio(const control::Packet& p) {
   switch (p.command) {
     case control::Command::Arm:
@@ -298,7 +311,7 @@ void handleRadio(const control::Packet& p) {
       // Build this node's 0xAE reply (identity + housekeeping — telemetry, not
       // sensor data, Rule 1) and queue it for our ID-derived slot.
       control::NodeReply r;
-      std::snprintf(r.node_id, sizeof r.node_id, "%s", nodeRollCallId());
+      setIdField(r.node_id, sizeof r.node_id, nodeRollCallId());
       r.state = static_cast<std::uint8_t>(g_ctrl.state());
       long dv = std::lround(g_power.volts() * 10.0f);
       if (dv < 0) dv = 0;
@@ -525,11 +538,34 @@ void loadCalibrationFromSd() {
   }
 }
 
+// Drive every chip-select on the ADR carrier HIGH (deselected) before any SPI
+// bus is started, so no two devices can answer at once during start-up — this
+// includes the CS pins of devices a given role does not sample (one talker at
+// reset). The ADS1220 (SPI) and radio (SPI1) drivers also idle their own CS in
+// begin(); doing it here first guarantees the ordering across both buses.
+void idleAllChipSelects() {
+  const std::uint8_t cs[] = {
+      pins::kHighGCs,      pins::kImuCs,        pins::kLoadAdcCs[0],
+      pins::kLoadAdcCs[1], pins::kLoadAdcCs[2], pins::kLoadAdcCs[3],
+      pins::kLoadAdcCs[4], pins::kRadioCs,
+  };
+  for (std::uint8_t pin : cs) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+  }
+}
+
 }  // namespace
 
 void setup() {
   pinMode(pins::kStatusLed, OUTPUT);
   digitalWrite(pins::kStatusLed, HIGH);
+
+  // Single talker at reset: deselect every SPI device before any bus begin().
+  idleAllChipSelects();
+
+  // Wired trigger INPUT from the Sync Master: defined idle level when unplugged.
+  pinMode(pins::kTrigIn, INPUT_PULLUP);
 
   Serial.begin(115200);
   g_console.begin();

@@ -10,13 +10,14 @@ the ADRs talk over a 915 MHz LoRa **control** link only (arm / trigger / sync / 
 It lives in `firmware/` as a self-contained PlatformIO project, separate from the DropLab analyser
 at the repo root (which keeps its own `CLAUDE.md`).
 
-> **Reconstruction note.** The original reference sketch (`ADR_Firmware/`, `SyncMaster/`) and the
-> authoritative `ADR_carrier_connections.csv` were lost when a previous cloud container was replaced,
-> and have not been re-provided. This project is therefore built to the written hardware spec, not
-> ported from the reference sketch — there is no reference code in the repo to "convert" or to fix
-> for compilation. Everything derived from the spec text (the pin map in `include/board_pins.h`, the
-> control-packet shape) is marked and must be reconciled against those files once restored (see
-> **Open questions**). Nothing hardware-specific is invented (Rule 11).
+> **Reconstruction note.** The original reference sketch (`ADR_Firmware/`, `SyncMaster/`) was lost
+> when a previous cloud container was replaced and has **not** been re-provided, so this project is
+> built to the written hardware spec, not ported from the sketch — there is no reference code in the
+> repo to "convert" or to fix for compilation. The authoritative **KiCad connection lists have since
+> been restored** (`hardware/ADR_carrier_connections.csv`, `hardware/SyncMaster_connections.csv`):
+> `include/board_pins.h` has been reconciled against them pin-by-pin and `tools/test_pins.py` keeps
+> it honest in `make test`. The control-packet shape (from the lost `SyncMaster.ino`) is still a
+> reconstruction (Rule 10). Nothing hardware-specific is invented (Rule 11).
 
 ## Hard rules (do not violate)
 1. **No network code of any kind.** No Wi-Fi, Bluetooth, Ethernet, USB networking or cloud calls.
@@ -56,7 +57,7 @@ at the repo root (which keeps its own `CLAUDE.md`).
 | ISM330DHCX | IMU (accel + gyro), swappable | SPI | CS 9 |
 | BMP390 | barometric altitude | I2C (`Wire`) | SDA 18 / SCL 19 |
 | NEO-M9N | GNSS + 1PPS | UART (`Serial1`) | RX 0 / TX 1 @ 38400, PPS pin 5 |
-| RFM95W | 915 MHz LoRa (control only) | **SPI1** | MOSI1 26 / SCK1 27 / MISO1 39 / CS 38 / INT 37 / RST 36 |
+| RFM95W | 915 MHz LoRa (control only) | **SPI1** (node) / **SPI** (Sync Master) | node: MOSI1 26 / SCK1 27 / MISO1 39; Sync Master: MOSI 11 / MISO 12 / SCK 13; both: CS 38 / INT 37 / RST 36 |
 | DS3231 | RTC (timebase fallback) | I2C (`Wire`) | SDA 18 / SCL 19 |
 | ADS1220 ×≤5 | load-link ADC | SPI mode 1 (bus **SPI**) | CS 14/16/17/20/21; ext CLK pin 33; ch0 DRDY 15 (fallback DRDY 15/23/24/25/28) |
 | LED | status | GPIO | pin 2 |
@@ -68,8 +69,11 @@ on AIN0/AIN1. **Bus split (open questions #3/#7, resolved):** the sampled SPI se
 ISM330DHCX, every ADS1220) share **SPI** (SCK 13 / MOSI 11 / MISO 12) and are touched **only from the
 sampling interrupt once armed**; the **RFM95W moves to SPI1** (MOSI1 26 / SCK1 27 / MISO1 39, with
 `SPI1.setMISO(39)`; CS 38 / INT 37 / RST 36) and is touched **only from the main loop**. Drivers set
-the SPI mode per transaction. Authoritative pin source is `ADR_carrier_connections.csv`; until
-restored, `include/board_pins.h` holds the spec/decision values (UNVERIFIED) and must be reconciled.
+the SPI mode per transaction. **The Sync Master is a different board:** it samples nothing, so its
+RFM95W sits on the **primary SPI** (MOSI 11 / MISO 12 / SCK 13) — see `pins::master` — not SPI1.
+Authoritative pin source is the KiCad connection lists in `hardware/` (`ADR_carrier_connections.csv`,
+`SyncMaster_connections.csv`); `include/board_pins.h` is cross-checked against them pin-by-pin by
+`tools/test_pins.py` (part of `make test`), so a drift fails the gate.
 
 ## Sampling architecture (open question #3, resolved)
 - **STRUCT (500 Hz):** the `IntervalTimer` tick drives the sample (unchanged).
@@ -115,7 +119,12 @@ added and pinned as each driver is implemented against its datasheet — Rule 11
 
 Via the Makefile:
 - `make build-all` — build all five firmware images (`pio run`).
-- `make test` — run host unit tests (`pio test -e native`).
+- `make test` — the full host gate: Unity suites (`pio test -e native`), the adr2csv round-trip,
+  the uniform-resample check, the **pin-vs-CSV cross-check** (`make pins` → `tools/test_pins.py`),
+  and the bench-report self-test.
+- `make pins` — cross-check every `board_pins.h` constant against the `hardware/*.csv` connection
+  lists for both boards (derivation in `tools/pins_from_csv.py`, firmware values via
+  `tools/dump_pins.cpp`); any drift fails, naming the net.
 - `make size` — build and print flash/RAM usage per image.
 - `make clean` — remove build artefacts.
 
@@ -242,7 +251,9 @@ firmware/
   test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
                      #   log_format/ node_state/ watchdog/ calibration/ console/ radio/ ads1220
   tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
-                     #   make_capture.cpp (generator), test_roundtrip.py
+                     #   make_capture.cpp (generator), test_roundtrip.py, test_resample.py,
+                     #   pins_from_csv.py + dump_pins.cpp + test_pins.py (pin/CSV cross-check)
+  hardware/          # authoritative KiCad connection lists (ADR_carrier / SyncMaster .csv)
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md
 ```
 `core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
@@ -318,10 +329,13 @@ from the role flag.
   format/CRC, but the latency *values* are only meaningful on real hardware (bench procedure).
 - `kNodeIndex` in `main.cpp` is a `0` placeholder: the real per-unit id/index mapping comes from the
   SD calibration file (Rule 8, open question #9).
-- `include/board_pins.h` is from the written spec + the OQ#3/#7 decisions, not the (still-lost)
-  `ADR_carrier_connections.csv`. The **SPI1 radio pins** (MOSI1 26 / SCK1 27 / MISO1 39), the
-  **ADS1220 external clock pin 33**, and the **TENSION fallback DRDY pins 23/24/25/28** are decision
-  values, UNVERIFIED until the CSV is restored and the board is in hand.
+- `include/board_pins.h` is now **reconciled against the restored KiCad connection lists** in
+  `hardware/` (both boards), and `tools/test_pins.py` enforces it in `make test`. Every ADR-node and
+  Sync Master net matches the CSV (node SPI1 radio 26/27/39, Sync Master SPI radio 11/12/13, ext
+  clock pin 33, DRDY 15/23/24/25/28). These are now CSV-confirmed on paper; they remain **not
+  measured on a physical board** (no hardware this session). The Teensy-core pin tables confirm
+  26/27/39 are valid MOSI1/SCK1/MISO1 and that SPI1's default MISO1 is pin 1 (the GNSS TX), so the
+  node's `SPI1.setMISO(39)` is required.
 - **ADS1220 external common clock** (pin 33, FlexPWM, target ~4.096 MHz): the **achieved frequency and
   resulting sample rate**, the **external-clock frequency range**, and **CLK-pin availability on the
   Olimex BB-ADS1220** are UNVERIFIED. Whether the ADS1220 needs a **register setting to accept an
@@ -334,7 +348,9 @@ from the role flag.
   datasheet direction; UNVERIFIED on hardware.
 
 ## Open questions (resolve before writing drivers / freezing the log format)
-1. **Restore the reference files** — `ADR_Firmware/`, `SyncMaster/`, `ADR_carrier_connections.csv`.
+1. **Reference files** — the connection lists are **restored** (`hardware/*.csv`, board_pins reconciled
+   + `tools/test_pins.py` in the gate). Still missing: the reference sketches `ADR_Firmware/` and
+   `SyncMaster/` (needed to freeze the control-packet layout, OQ #2).
 2. **Sync packet layout** — field order, sizes, endianness, any CRC/nonce in `SyncMaster.ino`. The
    repo's `core/control_packet.h` is a 14-byte reconstruction and must be reconciled against it.
    Also confirm the **LoRa radio parameters** (frequency / power / duty cycle in `config.h`) against

@@ -5,6 +5,7 @@
 #   make test-unit   run host Unity unit tests only (native env)
 #   make roundtrip   build the capture generator and run the adr2csv round-trip
 #   make resample    adr2csv uniform-resample + measured-rate test (2% fast/slow)
+#   make pins        cross-check every firmware pin vs the KiCad connection CSVs
 #   make report-selftest  run the bench report (tools/adr_report.py) self-test
 #   make demo        produce a sample 5 s / 5-channel TENSION CSV (demo/)
 #   make size        build and print flash/RAM usage per firmware image
@@ -17,14 +18,15 @@ PY  ?= python3
 CXX ?= g++
 DEMO_DIR ?= demo
 
-.PHONY: build-all test test-unit roundtrip resample report-selftest demo size clean
+.PHONY: build-all test test-unit roundtrip resample pins report-selftest demo size clean
 
 build-all:
 	$(PIO) run
 
 # The full test gate: Unity host suites, the firmware->adr2csv round-trip, the
-# uniform-resample / measured-rate test, and the bench report self-test.
-test: test-unit roundtrip resample report-selftest
+# uniform-resample / measured-rate test, the pin-vs-CSV cross-check, and the
+# bench report self-test.
+test: test-unit roundtrip resample pins report-selftest
 
 test-unit:
 	$(PIO) test -e native
@@ -34,6 +36,9 @@ roundtrip:
 
 resample:
 	$(PY) tools/test_resample.py
+
+pins:
+	$(PY) tools/test_pins.py
 
 report-selftest:
 	$(PY) tools/adr_report.py --selftest
