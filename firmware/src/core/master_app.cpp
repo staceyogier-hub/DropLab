@@ -433,20 +433,28 @@ void MasterController::renderDisplay(DisplayModel& m) const {
                   stateName());
 
   // Clamp the small status counters to bounded, displayable ranges before
-  // formatting. A real GNSS fix never reports more than a few dozen satellites
-  // and the timebase source is a small enum, so for every real value this is a
-  // no-op; it only caps a corrupt/garbage value so it can never be truncated
-  // mid-number on the 21-column OLED line (and lets the compiler prove the
-  // snprintf cannot truncate — no -Wformat-truncation).
-  const int sat_shown = st_.satellites < 0 ? 0 : (st_.satellites > 99 ? 99 : st_.satellites);
-  const int src_shown = st_.time_source < 0 ? 0 : (st_.time_source > 9 ? 9 : st_.time_source);
+  // formatting, and hold them in an unsigned char printed with the matching
+  // %hhu length modifier. A real GNSS fix never reports more than a few dozen
+  // satellites and the timebase source is a small enum, so for every real value
+  // this is a no-op; it only caps a corrupt/garbage value so it can never be
+  // truncated mid-number on the 21-column OLED line. The unsigned-char type is
+  // what lets the compiler prove the field fits — a %hhu directive emits at most
+  // three digits (0..255) — WITHOUT relying on value-range propagation, so there
+  // is no -Wformat-truncation at any optimisation level, including the -O0
+  // native host build. (A plain int clamp only silences the warning where VRP
+  // runs, e.g. the -O2 Teensy images; the -O0 host build still flagged it,
+  // because it could not prove the clamped int was non-negative.)
+  const unsigned char sat_shown = static_cast<unsigned char>(
+      st_.satellites < 0 ? 0 : (st_.satellites > 99 ? 99 : st_.satellites));
+  const unsigned char src_shown = static_cast<unsigned char>(
+      st_.time_source < 0 ? 0 : (st_.time_source > 9 ? 9 : st_.time_source));
   if (st_.time_valid) {
     if (st_.satellites >= 0)
-      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK sat=%d", sat_shown);
+      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK sat=%hhu", sat_shown);
     else
-      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK src=%d", src_shown);
+      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK src=%hhu", src_shown);
   } else {
-    std::snprintf(m.line[1], DisplayModel::kCols, "GNSS NO-FIX src=%d", src_shown);
+    std::snprintf(m.line[1], DisplayModel::kCols, "GNSS NO-FIX src=%hhu", src_shown);
   }
 
   std::snprintf(m.line[2], DisplayModel::kCols, "NODES %u/%u seen",

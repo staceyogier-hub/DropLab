@@ -141,12 +141,19 @@ third-party warnings never mask ours.
 ### Build results (this session)
 All five production images **plus the two fake-sensor bench images** (`adr_struct_fake`,
 `adr_tension_fake`) build successfully at `-Wall -Wextra`
-(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). Project code is now **warning-free
-across all seven images** — the former `-Wformat-truncation` in `core/master_app.cpp:437` (Sync
-Master OLED `%d`) is fixed by clamping the satellite/source counters to bounded ranges before
-`snprintf` (host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp).
-A fresh-clone build of commit `507fd57` reports **0 warnings** (`grep -c warning:` over the full
-build log). The sampling path and the timebase compile clean. The
+(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). Project code is **warning-free
+across all seven images**, and `pio test -e native` builds warning-free too — the
+`-Wformat-truncation` in `core/master_app.cpp` `renderDisplay()` (Sync Master OLED satellite/source
+counters) is fixed by clamping each counter and holding it in an `unsigned char` printed with the
+matching `%hhu` length modifier. The unsigned-char type bounds the directive to three digits
+(0..255) **by type alone**, so the compiler proves the field fits without relying on value-range
+propagation — the warning is therefore gone at **every** optimisation level, including the `-O0`
+native host build. (An earlier `int` clamp (commit `507fd57`) only silenced it where VRP runs, e.g.
+the `-O2` Teensy images; `pio test -e native` at `-O0` still flagged all three `snprintf`s.)
+Host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp. Verified
+this session: `pio run` + the two fake images report **0 warnings** (`grep -c warning:` over each
+build log) and `pio test -e native` is **0 warnings, 130/130 host tests passing**. The sampling path
+and the timebase compile clean. The
 full test gate (`make test`) is
 **130/130 Unity host tests passing** across 21 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
@@ -485,12 +492,18 @@ from the role flag.
   `DrdyScheduler` on `kLoadAdcDrdy0` (`src/main.cpp`) but instantiates no ADS1220 and sets
   `setSensorsHealthy(false)`, so it refuses to arm; that DRDY sample-clock path stays inert until the
   motion-sensor drivers are written.
-- **Build warning — FIXED (commit `507fd57`).** `core/master_app.cpp:437` used to emit
-  `-Wformat-truncation` (Sync Master OLED `%d` satellite/source count into a 21-col line).
-  `renderDisplay()` now clamps both counters (satellites 0..99, source 0..9) before `snprintf` — a
-  no-op for every real value, and it lets the compiler prove no truncation. Host-tested by
+- **Build warning — FIXED.** `core/master_app.cpp` `renderDisplay()` used to emit
+  `-Wformat-truncation` on the Sync Master OLED satellite/source counters (each `%d` into the
+  21-col line). An earlier clamp (commit `507fd57`) stored the clamped value in an `int`; that
+  silenced the warning only where value-range propagation runs (the `-O2` Teensy images), but the
+  `-O0` native host build (`pio test -e native`) still flagged all three `snprintf`s — the compiler
+  proved only the clamp's *upper* bound and assumed the `int` could still be a large negative
+  (`[-2147483648, 9]`). The counters are now clamped (satellites 0..99, source 0..9) and held in an
+  `unsigned char` printed with `%hhu`, which bounds the directive to three digits (0..255) **by type
+  alone** — no VRP needed — so the warning is gone at every optimisation level, native build
+  included. A no-op for every real value. Host-tested by
   `test_syncmaster::test_display_satellite_count_is_bounded` (fails without the clamp). All seven
-  images now build at `-Wall -Wextra` with **zero warnings**.
+  images build at `-Wall -Wextra`, and `pio test -e native` builds, with **zero warnings**.
 
 ### Radio-protocol verification findings (carry forward)
 - **Node transmit inhibit added (was a gap).** Before this pass only the Sync Master had a transmit
