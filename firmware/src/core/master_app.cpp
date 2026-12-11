@@ -432,16 +432,21 @@ void MasterController::renderDisplay(DisplayModel& m) const {
     std::snprintf(m.line[0], DisplayModel::kCols, "%s --:--:-- NOUTC",
                   stateName());
 
+  // Clamp the small status counters to bounded, displayable ranges before
+  // formatting. A real GNSS fix never reports more than a few dozen satellites
+  // and the timebase source is a small enum, so for every real value this is a
+  // no-op; it only caps a corrupt/garbage value so it can never be truncated
+  // mid-number on the 21-column OLED line (and lets the compiler prove the
+  // snprintf cannot truncate — no -Wformat-truncation).
+  const int sat_shown = st_.satellites < 0 ? 0 : (st_.satellites > 99 ? 99 : st_.satellites);
+  const int src_shown = st_.time_source < 0 ? 0 : (st_.time_source > 9 ? 9 : st_.time_source);
   if (st_.time_valid) {
     if (st_.satellites >= 0)
-      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK sat=%d",
-                    st_.satellites);
+      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK sat=%d", sat_shown);
     else
-      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK src=%d",
-                    st_.time_source);
+      std::snprintf(m.line[1], DisplayModel::kCols, "GNSS LOCK src=%d", src_shown);
   } else {
-    std::snprintf(m.line[1], DisplayModel::kCols, "GNSS NO-FIX src=%d",
-                  st_.time_source);
+    std::snprintf(m.line[1], DisplayModel::kCols, "GNSS NO-FIX src=%d", src_shown);
   }
 
   std::snprintf(m.line[2], DisplayModel::kCols, "NODES %u/%u seen",

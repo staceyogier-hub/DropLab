@@ -349,6 +349,27 @@ void test_display_lines_and_fault_invert() {
   TEST_ASSERT_NOT_NULL(std::strstr(m.line[1], "NO-FIX"));
 }
 
+// A corrupt/oversized satellite count must not be written past the end of the
+// OLED field or chopped mid-number; it is clamped to a bounded 2-digit range.
+// Without the clamp in renderDisplay(), snprintf("sat=%d", 1234567890) overflows
+// the 21-column line and is truncated to "GNSS LOCK sat=1234567" (no "sat=99").
+void test_display_satellite_count_is_bounded() {
+  MasterLink link;
+  FakeTx tx;
+  FakeEvents ev;
+  MasterController app(link, tx, ev);
+  MasterController::Status s = okStatus(3723.0);
+  s.satellites = 1234567890;  // garbage: far beyond any real GNSS fix
+  app.tick(s, 0);
+  DisplayModel m;
+  app.renderDisplay(m);
+  // Stays inside the buffer, shows the "GNSS LOCK sat=" field, and is clamped
+  // to a bounded 2-digit value rather than a truncated giant number.
+  TEST_ASSERT_TRUE(std::strlen(m.line[1]) < DisplayModel::kCols);
+  TEST_ASSERT_NOT_NULL(std::strstr(m.line[1], "GNSS LOCK sat="));
+  TEST_ASSERT_NOT_NULL(std::strstr(m.line[1], "sat=99"));
+}
+
 // `expect <n>` changes how many nodes must answer before arming is allowed.
 void test_expect_sets_required_count() {
   MasterLink link;
@@ -437,6 +458,7 @@ int main(int, char**) {
   RUN_TEST(test_beacon_period_and_sync_command);
   RUN_TEST(test_event_log_records);
   RUN_TEST(test_display_lines_and_fault_invert);
+  RUN_TEST(test_display_satellite_count_is_bounded);
   RUN_TEST(test_expect_sets_required_count);
   RUN_TEST(test_rollcall_lists_missing_nodes_and_blocks_all_armed);
   return UNITY_END();
