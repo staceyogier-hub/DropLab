@@ -106,7 +106,7 @@ EEPROM, single choke in `NodeLink::transmit`).
 **Result:** `test_golden_vectors`, `test_radio_safety`, `test_spectrum` pass.
 Computed (at 20 dBm, set in V9): EIRP 21.5 dBm (141 mW) ≪ 1 W, PSD 0.847 mW/3 kHz
 ≪ 25 mW/3 kHz,
-occupied 919.65–920.15 MHz inside 915–928; arm/trigger/disarm reach all 11 nodes
+occupied 919.65–920.15 MHz inside 915–928; arm/trigger/disarm reach all 12 nodes
 under a 30 %-loss link; corrupt/replayed/wrong-magic frames rejected; two nodes
 on one beacon agree to 1.0 µs. **Not on hardware:** all airtimes and the agree
 figure are from the model; the RFM95W register init is still a stub; the fixed
@@ -183,11 +183,13 @@ trade-offs —
 4. attitude **and** vz confirmed **host-side** (not fused on the node), closing
    open question #5 per Rule 3.
 
-The 11-entry roll-call (`config::kExpectedNodeIds`) was also renamed from the
-`ADR-01..11` placeholders to the reference scheme — `PLT-FL/FR/RL/RR`,
-`LOAD-FL/FR/RL/RR`, `LOAD-CT`, `CANOPY`, `EXTRACT` — with a `static_assert` tying
-the array length to `kExpectedNodeCount` (OQ #9 naming resolved; the SD
-calibration-file format remains open).
+The roll-call (`config::kExpectedNodeIds`) was also renamed from the `ADR-01..11`
+placeholders to the reference scheme — `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`,
+`LOAD-CT`, `CANOPY`, `EXTRACT` — and a 12th entry, `TENSION`, was added for the
+load-link tension box (it answers the roll-call with that one radio id and logs
+its sling legs as separate `SLING-*` CSV rows). A `static_assert` ties the array
+length to `kExpectedNodeCount` (now 12). OQ #9 naming resolved; the SD
+calibration-file format remains open.
 
 Divergences **not** adopted / noted: the node `0xAE` roll-call reply is this
 firmware's own extension (kept by owner decision; the reference node never
@@ -345,17 +347,18 @@ adr_tension `60e127fb…e39202d15`, syncmaster `82e8bd5a…9477902d`, adr_struct
 
 ### Firmware binary SHA-256 — V9 build (the current reconciliation)
 Reproducible `.hex` of the five production images after the full V9 reconciliation
-(3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, **and** the
-roll-call rename to the reference scheme). All five differ from the V1–V8 build —
-the roster rename touches the Sync Master image too.
+(3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, the roll-call rename
+to the reference scheme, **and** the added `TENSION` roll-call entry, count 12).
+All five differ from the V1–V8 build — the roster changes touch the Sync Master
+image too.
 
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
-| adr_struct | `77c80063e4c60a7096f9f0a1638cbd3a07c49985af66f2681cc1425b237a8e36` |
-| adr_canopy | `3e66b78cd88d354b90c664dde8c90cba93de199790551a78fa2918bc39f10d41` |
-| adr_extract | `731ae501a394d51a1a979569f19da5658ee450ddb55eea606b68758ba9d49f5d` |
-| adr_tension | `288afffd3bbc15448d93ac374177d6ed5aaf252abf314a52ba825d6677dd5c84` |
-| syncmaster | `07c6b0af10a48f64148fcbcff8f919f25cc9bc986b52a277e0be8038365616e6` |
+| adr_struct | `1b5a4348d86d6cc72a8366eab1c445545d1631be929c3ecb462797ce73278aee` |
+| adr_canopy | `ff9054b4e12320d19c09e82f9e13e4e4e62a3c56bcea8fdb7d4e585f6833cbf6` |
+| adr_extract | `7300cd52f735ba9202906f5972440d09929be9695d5651817e78fb70eb683d6a` |
+| adr_tension | `396c4c2c7c2814249e7c40a334d4846073d7ed29d7a83d8563138117fe0722d4` |
+| syncmaster | `fb117c352c86b0983b28ac4db4b69676818db6c489bae68d7ca3e668af40e4f7` |
 
 ---
 

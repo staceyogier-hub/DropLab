@@ -170,7 +170,7 @@ REPLY "ADR-07"   : AE 41 44 52 2D 30 37 00 00 03 27 03 D2 04 00 00 00 00 01 00 5
 
 > The `ADR-07` above is an illustrative `node_id` chosen to pin the wire bytes; it
 > is **not** a roster entry. The live roll-call (`config::kExpectedNodeIds`) is
-> `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`, `CANOPY`, `EXTRACT`.
+> `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`, `CANOPY`, `EXTRACT`, `TENSION`.
 
 ---
 
@@ -253,7 +253,7 @@ centre.
 * After a PING the master listens for `kReplyWindowMs`. Each node answers in a slot
   derived from its index in `config::kExpectedNodeIds`
   (`replySlotOffsetMs = index × kReplySlotMs`, 100 ms), so up to
-  `kExpectedNodeCount` (11) replies never collide. At 500 kHz one 22-byte reply is
+  `kExpectedNodeCount` (12) replies never collide. At 500 kHz one 22-byte reply is
   ~14.1 ms, comfortably inside a 100 ms slot.
 * The master records **per expected node** whether it was heard (`MasterLink::Slot.seen`).
   The console `nodes` command prints each expected id as `HEARD` or `-----`, so the

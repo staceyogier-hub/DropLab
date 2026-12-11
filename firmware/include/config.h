@@ -193,21 +193,26 @@ constexpr float kPostTriggerSeconds = 12.0f;  // keep logging this long post-tri
 // --- Node application (state machine, power, watchdog) ---
 constexpr float kLowBatteryVolts = 3.3f;        // stop logging cleanly below this
 constexpr std::uint32_t kWatchdogTimeoutMs = 2000;  // main-loop stall -> reset
-constexpr std::uint8_t kExpectedNodeCount = 11;     // Sync Master roll-call size
+constexpr std::uint8_t kExpectedNodeCount = 12;     // Sync Master roll-call size
 
 // Expected node IDs in the roll-call, using the restored reference config.h
 // naming scheme (its ADR_NODE_ID examples): four platform corners, four load
-// corners, the load centre-top, the mains canopy and the extraction node. A
-// unit's real id can still be overridden from its SD calibration file (Rule 8).
-// The ORDER fixes each node's reply slot, so do not reorder without re-checking
-// the slot plan. Each is <= control::kNodeIdLen (8) chars so it fits the reply
-// packet's node_id field; the static_assert below keeps the count honest.
+// corners, the load centre-top, the mains canopy, the extraction node, and the
+// load-link tension box. A unit's real id can still be overridden from its SD
+// calibration file (Rule 8). The TENSION box answers the roll-call with this one
+// radio id; it logs its individual sling legs as separate CSV node_ids
+// (SLING-L1..L4, SLING-APEX in app/sampling.cpp) — those are channel row ids, not
+// roll-call ids. The ORDER fixes each node's reply slot, so do not reorder
+// without re-checking the slot plan. Each is <= control::kNodeIdLen (8) chars so
+// it fits the reply packet's node_id field; the static_assert keeps the count
+// honest.
 constexpr const char* kExpectedNodeIds[kExpectedNodeCount] = {
     "PLT-FL",  "PLT-FR",  "PLT-RL",  "PLT-RR",   // platform corners
     "LOAD-FL", "LOAD-FR", "LOAD-RL", "LOAD-RR",   // load-link corners
     "LOAD-CT",                                    // load centre-top
     "CANOPY",                                     // mains canopy
-    "EXTRACT"};                                   // extraction parachute
+    "EXTRACT",                                    // extraction parachute
+    "TENSION"};                                   // load-link tension box (sling legs -> SLING-* rows)
 static_assert(sizeof(kExpectedNodeIds) / sizeof(kExpectedNodeIds[0]) ==
                   kExpectedNodeCount,
               "kExpectedNodeIds must have exactly kExpectedNodeCount entries");
