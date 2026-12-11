@@ -566,10 +566,11 @@ from the role flag.
 8. **Pre/post-trigger windows — RESOLVED.** Set to the reference values 2026-12-11: `PRETRIGGER_S`
    3.0 s, `POSTTRIGGER_S` 12.0 s. The ISR→main ring is sized separately for write-latency only
    (`kRingSeconds`, 0.25 s). (RAM2-free impact on the 2000 Hz roles is documented in the size table.)
-9. **node_id naming & SD calibration file** — convention now known from the reference (`PLT-FL/FR/RL/RR`,
-   `LOAD-FL/../LOAD-CT`, `CANOPY`, `EXTRACT`; TENSION emits one id per sling leg). Still open: whether
-   the 11-entry roll-call placeholders (`ADR-01..11`) should be renamed to this scheme, and the exact
-   SD calibration file format.
+9. **node_id naming — DONE; SD calibration file format still open.** The 11-entry roll-call now uses
+   the reference scheme (`config::kExpectedNodeIds` = `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`,
+   `CANOPY`, `EXTRACT`); a `static_assert` ties the count to the array. TENSION still emits one id per
+   sling leg (`SLING-L1..L4`, `SLING-APEX`) for its CSV rows. Still open: the exact SD calibration file
+   format, and whether a TENSION box needs its own roll-call entry (none is in the reference's 11).
 10. **Log file naming / rotation** and tail recovery after power loss on impact.
 11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
     sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;

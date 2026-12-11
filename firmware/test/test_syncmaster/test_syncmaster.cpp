@@ -312,13 +312,13 @@ void test_event_log_records() {
   app.tick(okStatus(), 0);
   app.onConsoleLine("expect 1", out);
   app.onConsoleLine("ping", out);
-  feedReplies(app, 1);  // logs REPLY ADR-01
+  feedReplies(app, 1);  // logs REPLY PLT-FL (roll-call index 0)
   app.onConsoleLine("arm confirm", out);
   MasterController::Status lost = okStatus();
   lost.time_valid = false;
   app.tick(lost, 1);  // GNSS time lost
   TEST_ASSERT_TRUE(ev.contains("PING"));
-  TEST_ASSERT_TRUE(ev.contains("REPLY ADR-01"));
+  TEST_ASSERT_TRUE(ev.contains("REPLY PLT-FL"));
   TEST_ASSERT_TRUE(ev.contains("ARM"));
   TEST_ASSERT_TRUE(ev.contains("GNSS"));
   TEST_ASSERT_TRUE(ev.contains("t="));  // each line carries a UTC time
@@ -424,9 +424,9 @@ void test_rollcall_lists_missing_nodes_and_blocks_all_armed() {
       if (l.find(id) != std::string::npos) return &l;
     return nullptr;
   };
-  const std::string* l1 = lineFor("ADR-01");
-  const std::string* l3 = lineFor("ADR-03");  // index 2, silent
-  const std::string* l5 = lineFor("ADR-05");  // index 4, silent
+  const std::string* l1 = lineFor("PLT-FL");  // index 0, present
+  const std::string* l3 = lineFor("PLT-RL");  // index 2, silent
+  const std::string* l5 = lineFor("LOAD-FL");  // index 4, silent
   TEST_ASSERT_NOT_NULL(l1);
   TEST_ASSERT_NOT_NULL(l3);
   TEST_ASSERT_NOT_NULL(l5);

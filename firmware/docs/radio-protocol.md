@@ -168,6 +168,10 @@ REPLY "ADR-07"   : AE 41 44 52 2D 30 37 00 00 03 27 03 D2 04 00 00 00 00 01 00 5
                    time_source=3, time_err_us=1234, overrun_count=65536
 ```
 
+> The `ADR-07` above is an illustrative `node_id` chosen to pin the wire bytes; it
+> is **not** a roster entry. The live roll-call (`config::kExpectedNodeIds`) is
+> `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`, `CANOPY`, `EXTRACT`.
+
 ---
 
 ## 7. Spectrum budget

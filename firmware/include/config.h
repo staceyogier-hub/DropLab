@@ -195,13 +195,22 @@ constexpr float kLowBatteryVolts = 3.3f;        // stop logging cleanly below th
 constexpr std::uint32_t kWatchdogTimeoutMs = 2000;  // main-loop stall -> reset
 constexpr std::uint8_t kExpectedNodeCount = 11;     // Sync Master roll-call size
 
-// Expected node IDs in the roll-call. PLACEHOLDER names — UNVERIFIED (open
-// question #9: the real per-unit ids are set in each unit's SD calibration
-// file). Keep the count in step with kExpectedNodeCount; each is <=
-// control::kNodeIdLen (8) chars so it fits the reply packet's node_id field.
+// Expected node IDs in the roll-call, using the restored reference config.h
+// naming scheme (its ADR_NODE_ID examples): four platform corners, four load
+// corners, the load centre-top, the mains canopy and the extraction node. A
+// unit's real id can still be overridden from its SD calibration file (Rule 8).
+// The ORDER fixes each node's reply slot, so do not reorder without re-checking
+// the slot plan. Each is <= control::kNodeIdLen (8) chars so it fits the reply
+// packet's node_id field; the static_assert below keeps the count honest.
 constexpr const char* kExpectedNodeIds[kExpectedNodeCount] = {
-    "ADR-01", "ADR-02", "ADR-03", "ADR-04", "ADR-05", "ADR-06",
-    "ADR-07", "ADR-08", "ADR-09", "ADR-10", "ADR-11"};
+    "PLT-FL",  "PLT-FR",  "PLT-RL",  "PLT-RR",   // platform corners
+    "LOAD-FL", "LOAD-FR", "LOAD-RL", "LOAD-RR",   // load-link corners
+    "LOAD-CT",                                    // load centre-top
+    "CANOPY",                                     // mains canopy
+    "EXTRACT"};                                   // extraction parachute
+static_assert(sizeof(kExpectedNodeIds) / sizeof(kExpectedNodeIds[0]) ==
+                  kExpectedNodeCount,
+              "kExpectedNodeIds must have exactly kExpectedNodeCount entries");
 // Each node answers a PING in a slot derived from its index in kExpectedNodeIds
 // so the replies do not collide. The slot must exceed one reply's airtime
 // (~14.1 ms for the 22-byte 0xAE packet at SF7/BW500; was ~57 ms at BW125) plus

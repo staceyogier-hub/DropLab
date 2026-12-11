@@ -183,11 +183,18 @@ trade-offs —
 4. attitude **and** vz confirmed **host-side** (not fused on the node), closing
    open question #5 per Rule 3.
 
+The 11-entry roll-call (`config::kExpectedNodeIds`) was also renamed from the
+`ADR-01..11` placeholders to the reference scheme — `PLT-FL/FR/RL/RR`,
+`LOAD-FL/FR/RL/RR`, `LOAD-CT`, `CANOPY`, `EXTRACT` — with a `static_assert` tying
+the array length to `kExpectedNodeCount` (OQ #9 naming resolved; the SD
+calibration-file format remains open).
+
 Divergences **not** adopted / noted: the node `0xAE` roll-call reply is this
 firmware's own extension (kept by owner decision; the reference node never
-transmits); `ROLE_CAMSYNC` (reference role 4) is documented, not implemented; the
-11-entry roll-call placeholders (`ADR-01..11`) still await the reference naming
-scheme (OQ #9).
+transmits); `ROLE_CAMSYNC` (reference role 4) is documented, not implemented. The
+`test_golden_vectors` reply fixture still uses an illustrative `ADR-07` id to pin
+the wire bytes — that is a codec fixture, not a roster entry, left unchanged so
+the pinned bytes/CRC stay stable.
 
 **Result:** all five production images (plus the two fake-sensor images) build at
 `-Wall -Wextra` with **zero warnings**; the full `make test` gate is **green**
@@ -317,8 +324,9 @@ The flashable `firmware.hex` is the authoritative artefact. It is **reproducible
 for the two envs re-tested (`adr_struct`, `syncmaster`). The `.elf` embeds
 absolute debug paths and is therefore **build-specific** (its hash changes with
 the build directory); it is listed for completeness only. **These hashes are
-superseded by the V9 build below** for the four node images (the Sync Master image
-is byte-identical, as it depends on none of the V9 config).
+superseded by the V9 build below** — the reconciliation changed all five images
+(the config decisions changed the four node images; the roll-call rename then
+changed the Sync Master image as well).
 
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
@@ -336,18 +344,18 @@ adr_tension `60e127fb…e39202d15`, syncmaster `82e8bd5a…9477902d`, adr_struct
 `15cf7f53…eb58c488`, adr_tension_fake `7438dd3f…f2a796d0`.
 
 ### Firmware binary SHA-256 — V9 build (the current reconciliation)
-Reproducible `.hex` of the five production images after the V9 config changes
-(3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm). `syncmaster` is
-unchanged from V1–V8 (same bytes), confirming the change set touches only the
-node images.
+Reproducible `.hex` of the five production images after the full V9 reconciliation
+(3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, **and** the
+roll-call rename to the reference scheme). All five differ from the V1–V8 build —
+the roster rename touches the Sync Master image too.
 
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
-| adr_struct | `902652b3ff256d58b4e7c39b3988af30b836e2d98ccc08215f97d24af0aedee9` |
-| adr_canopy | `9c0f006f7a3b9e977248e9f023b34337a1e5680631f39ff4989c6d0fd608d576` |
-| adr_extract | `3d7269d32e85807a989243a15dd01d33343d55cbdab0d3ad328f66d0e3f8cd05` |
-| adr_tension | `80be5a2a702238e12d0b14ebec607e5c469b9747121344fde0d0dc7b75a64900` |
-| syncmaster | `2d576c4dfbd374c62af61ecb566d75e3c75a6111b410a2e2d9ec019b60c573ac` |
+| adr_struct | `77c80063e4c60a7096f9f0a1638cbd3a07c49985af66f2681cc1425b237a8e36` |
+| adr_canopy | `3e66b78cd88d354b90c664dde8c90cba93de199790551a78fa2918bc39f10d41` |
+| adr_extract | `731ae501a394d51a1a979569f19da5658ee450ddb55eea606b68758ba9d49f5d` |
+| adr_tension | `288afffd3bbc15448d93ac374177d6ed5aaf252abf314a52ba825d6677dd5c84` |
+| syncmaster | `07c6b0af10a48f64148fcbcff8f919f25cc9bc986b52a277e0be8038365616e6` |
 
 ---
 

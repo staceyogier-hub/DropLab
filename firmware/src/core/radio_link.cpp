@@ -9,7 +9,8 @@ int expectedNodeIndex(const char* id) {
   if (!id) return -1;
   for (std::uint8_t i = 0; i < config::kExpectedNodeCount; ++i) {
     if (std::strncmp(id, config::kExpectedNodeIds[i], control::kNodeIdLen) == 0 &&
-        // require equal length up to the NUL so "ADR-1" != "ADR-10"
+        // require equal length so a shorter id is not accepted as a prefix of a
+        // longer one (e.g. "PLT-F" would not match "PLT-FL")
         std::strlen(id) == std::strlen(config::kExpectedNodeIds[i])) {
       return static_cast<int>(i);
     }
