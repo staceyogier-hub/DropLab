@@ -272,11 +272,23 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    line; after the `"GNSS LOCK sat="` prefix only 8 bytes remained.
    *Hardware effect:* benign for a real GNSS fix (counts ≤ ~60), but a corrupt
    `satellites` value would be chopped mid-number on the Sync Master status line.
-   *Fix:* clamp both counters to bounded ranges (satellites 0..99, source 0..9)
-   before formatting — a no-op for every real value, and it lets the compiler
-   prove no truncation. Added `test_display_satellite_count_is_bounded`
-   (fails without the clamp, passes with it). All seven images now build clean at
-   `-Wall -Wextra`.
+   *Fix (V8):* clamp both counters to bounded ranges (satellites 0..99, source
+   0..9) before formatting — a no-op for every real value. Added
+   `test_display_satellite_count_is_bounded` (fails without the clamp, passes
+   with it). This silenced the warning in the five optimised `pio run` firmware
+   images (at `-O2`/`-Os` value-range propagation sees the clamp).
+   *Completed (follow-up):* the clamp alone did **not** silence the **native
+   host-test build** (`pio test -e native`, `-O0`): without range propagation the
+   compiler still assumed the clamped `int` could be a large negative (reported
+   range `[-2147483648, 9]` — upper bound caught, lower missed) and warned on all
+   three `snprintf` calls. Fixed by holding each clamped counter in an
+   `unsigned char` and printing it with the matching `%hhu` length modifier,
+   which bounds the directive to three digits (0..255) **by type alone**, with no
+   VRP needed, so it is warning-free at every optimisation level. The clamp is
+   kept (it still bounds the *displayed* value to 0..99 / 0..9); display output is
+   unchanged for all real values. All seven firmware images **and** the native
+   host-test build now compile clean at `-Wall -Wextra` (verified this session:
+   `pio run` and `pio test -e native` each report `0` on `grep -c warning:`).
 
 ---
 
@@ -352,7 +364,11 @@ Reproducible `.hex` of the five production images after the full V9 reconciliati
 (3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, the roll-call rename
 to the reference scheme, **and** the added `TENSION` roll-call entry, count 12).
 All five differ from the V1–V8 build — the roster changes touch the Sync Master
-image too.
+image too. The `syncmaster` hash was refreshed once more after the
+`master_app.cpp` host-build warning fix (see §2 item 6); the four `adr_*` images
+do not link `MasterController`, so they are unchanged by that fix (and were
+byte-identical through the SD-calibration-format documentation change, which
+touched only comments/docs/tests).
 
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
@@ -360,7 +376,7 @@ image too.
 | adr_canopy | `ff9054b4e12320d19c09e82f9e13e4e4e62a3c56bcea8fdb7d4e585f6833cbf6` |
 | adr_extract | `7300cd52f735ba9202906f5972440d09929be9695d5651817e78fb70eb683d6a` |
 | adr_tension | `396c4c2c7c2814249e7c40a334d4846073d7ed29d7a83d8563138117fe0722d4` |
-| syncmaster | `fb117c352c86b0983b28ac4db4b69676818db6c489bae68d7ca3e668af40e4f7` |
+| syncmaster | `356c741f9a2383d262dec703a3c4e26d78593b6d071e1fe58a782115e6abd6c9` |
 
 ---
 
