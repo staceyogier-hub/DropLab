@@ -238,7 +238,8 @@ int main(int argc, char** argv) {
 
   // --- controller: arm, then trigger on the step -------------------------
   NodeConfig cfg = NodeConfig::defaultConfig();
-  cfg.post_trigger_s = 1.5f;        // bounded capture (pre 2.0 s + post 1.5 s)
+  cfg.post_trigger_s = 1.5f;        // bounded capture (pre window holds the ~2 s
+                                    // of pre-step data available; + post 1.5 s)
   if (kIsTension) cfg.kn_threshold = 4.0f;  // default 0 disables kN trigger; enable it
   NodeController ctrl(cfg);
   ctrl.setSensorsHealthy(true);

@@ -55,7 +55,8 @@ beacon-carries-UTC plumbing are not written; the fit is driven by fake edges.
 ### V3 — Node + Sync Master application layer (commits `bc2fa4b`, `c2d683b`, `89fe132`)
 **Checked:** the node capture state machine (IDLE/CONFIG/ARMED/LOGGING/POST/
 OFFLOAD, arm refusals, pre/post windows, re-arm onto a fresh file); the trigger
-engine (G/kN/radio/manual with consecutive-sample debounce); the SD calibration
+engine (G/kN/radio/manual; fires on the first over-threshold sample with a
+time-based re-trigger debounce — see V9); the SD calibration
 store (Rule 8); the console parser; the LoRa control packet codec + link
 (CRC-16 frame, sequence de-dup, roll-call); the ADS1220 register/command/
 sign-extension helpers; the Sync Master controller (absolute-UTC arm gating,
@@ -103,7 +104,8 @@ formula; the roll-call "shows non-answering nodes / never falsely reports all
 armed"; and a new **node transmit inhibit** (default INHIBITED, persisted in
 EEPROM, single choke in `NodeLink::transmit`).
 **Result:** `test_golden_vectors`, `test_radio_safety`, `test_spectrum` pass.
-Computed: EIRP 15.5 dBm (35.5 mW) ≪ 1 W, PSD 0.213 mW/3 kHz ≪ 25 mW/3 kHz,
+Computed (at 20 dBm, set in V9): EIRP 21.5 dBm (141 mW) ≪ 1 W, PSD 0.847 mW/3 kHz
+≪ 25 mW/3 kHz,
 occupied 919.65–920.15 MHz inside 915–928; arm/trigger/disarm reach all 11 nodes
 under a 30 %-loss link; corrupt/replayed/wrong-magic frames rejected; two nodes
 on one beacon agree to 1.0 µs. **Not on hardware:** all airtimes and the agree
@@ -147,6 +149,56 @@ mutation stage. The twelve and the test that caught each:
 warning count, flash/RAM, and firmware binary hashes (§3). **One defect fixed**
 this round (see §2, the last `-Wformat-truncation`). **Not on hardware:** still
 nothing has run on a Teensy.
+
+### V9 — Reconciliation against the restored reference + owner decisions (2026-12-11)
+
+**Checked:** the original reference firmware was re-provided and committed frozen
+in `reference/firmware/` (`ADR_Firmware.ino`, `SyncMaster.ino`, `config.h`,
+`RingBuffer.h`, `README.md`); `reference/PROVENANCE.md` holds the full
+reconciliation. The firmware **matches the reference on every shared contract**:
+control packet proven byte-for-byte (5-vector A/T/S/P/D diff of `encode()` vs the
+reference `broadcast()` — identical), CSV row schema, node state machine,
+`vz = -vDown` (descent negative), pre-trigger ring semantics, pin map, and the
+role/rate enums. This closes open questions #1, #2 (command packet), #4.
+
+**Applied (owner decisions):** four divergences were adopted after presenting the
+trade-offs —
+1. pre/post-trigger windows → reference **3.0 s / 12.0 s** (`config.h`,
+   `node_state.h`). RAM2-free on the 2000 Hz roles drops 49.5 % → **28.2 %**
+   (147,744 B), just under the 30 % guideline — an accepted trade. STRUCT 80.3 %,
+   TENSION 57.9 %.
+2. trigger defaults → reference **2.5 g / 5.0 kN**, and the debounce mechanism
+   changed from a 2-consecutive-sample deglitch to the reference's **time-based
+   50 ms re-trigger lockout**. **Behaviour consequence (intended):** a trigger now
+   fires on the **first** over-threshold sample — there is no single-sample spike
+   deglitch, matching the reference (a false capture is cheap; a missed transient
+   is not). Validate noise immunity on real sensor data (added to the UNVERIFIED
+   list). Thresholds remain SD-overridable per unit (Rule 8).
+3. LoRa TX power 14 → **20 dBm** (reference value, for link margin). EIRP 21.5 dBm
+   (141 mW) ≪ 1 W (8.5 dB under); PSD 0.847 mW/3 kHz ≪ 25 mW/3 kHz (~29× under) —
+   still well inside the ACMA 915-928 digital-modulation rows. **Requires** the
+   RFM95W PA_BOOST/PaDac high-power path in the (still-unwritten) SX127x driver,
+   and raises TX current. Channel kept at 919.9 MHz / BW500 (in-band, unlike the
+   reference's edge-of-band 915.0 nominal).
+4. attitude **and** vz confirmed **host-side** (not fused on the node), closing
+   open question #5 per Rule 3.
+
+Divergences **not** adopted / noted: the node `0xAE` roll-call reply is this
+firmware's own extension (kept by owner decision; the reference node never
+transmits); `ROLE_CAMSYNC` (reference role 4) is documented, not implemented; the
+11-entry roll-call placeholders (`ADR-01..11`) still await the reference naming
+scheme (OQ #9).
+
+**Result:** all five production images (plus the two fake-sensor images) build at
+`-Wall -Wextra` with **zero warnings**; the full `make test` gate is **green**
+(all Unity suites — the trigger and node-state suites rewritten to the fire-on-
+first semantics, net coverage increased — plus round-trip, resample, end-to-end
+and pin checks). A fail-first check confirmed a single over-threshold sample now
+fires where the old 2-sample code did not. The end-to-end row count (7002 ≈ 3.5 s)
+and the step at exactly t=2.000000 are unchanged, because only ~2 s of pre-step
+data exists to fill the larger window. **Not on hardware:** nothing has run on a
+Teensy; the +20 dBm PA path and the trigger's real-world noise immunity are
+bench items.
 
 ---
 
@@ -231,17 +283,20 @@ over the full build log = 0). Target met.
 
 | Env | FLASH used (code+data+hdr) | RAM1 free (stack) | RAM2 used | RAM2 free |
 |-----|---------------------------|-------------------|-----------|-----------|
-| adr_struct (500 Hz) | 148,476 B | 350,240 B | 75,520 B | 448,768 B (85.6 %) |
-| adr_canopy (2000 Hz) | 148,476 B | 350,240 B | 264,544 B | 259,744 B (49.5 %) |
-| adr_extract (2000 Hz) | 148,476 B | 350,240 B | 264,544 B | 259,744 B (49.5 %) |
-| adr_tension (2000 Hz) | 151,548 B | 350,176 B | 156,512 B | 367,776 B (70.1 %) |
+| adr_struct (500 Hz) | 148,476 B | 350,208 B | 103,520 B | 420,768 B (80.3 %) |
+| adr_canopy (2000 Hz) | 148,476 B | 350,208 B | 376,544 B | 147,744 B (28.2 %) |
+| adr_extract (2000 Hz) | 148,476 B | 350,208 B | 376,544 B | 147,744 B (28.2 %) |
+| adr_tension (2000 Hz) | 151,548 B | 350,144 B | 220,512 B | 303,776 B (57.9 %) |
 | syncmaster | 91,132 B | 408,928 B | 12,416 B | 511,872 B (97.6 %) |
-| adr_struct_fake | 148,476 B | 350,240 B | 75,520 B | 448,768 B (85.6 %) |
-| adr_tension_fake | 148,476 B | 350,176 B | 156,512 B | 367,776 B (70.1 %) |
+| adr_struct_fake | 148,476 B | 350,208 B | 103,520 B | 420,768 B (80.3 %) |
+| adr_tension_fake | 148,476 B | 350,144 B | 220,512 B | 303,776 B (57.9 %) |
 
-Flash is ~2 % of the 8 MB part on every image. RAM2 holds the acquisition
-buffers (`DMAMEM`); the worst case (canopy/extract) still leaves 49.5 % of RAM2
-free. **"RAM1 free (stack)" is the teensy_size "free for local variables"
+(Figures are the V9 build with `PRETRIGGER_S = 3.0 s`; the earlier V1–V8 build at
+commit `507fd57` used 2.0 s — see V9.) Flash is ~2 % of the 8 MB part on every
+image. RAM2 holds the acquisition buffers (`DMAMEM`); the worst case
+(canopy/extract) leaves 28.2 % of RAM2 free (147,744 B) — just under the 30 %
+guideline, an accepted trade for the 3.0 s pre-trigger window.
+**"RAM1 free (stack)" is the teensy_size "free for local variables"
 figure** — it counts FASTRUN code copied into DTCM, so it is lower than the
 hand-figure previously in `CLAUDE.md` (which is corrected to match this build).
 
@@ -256,12 +311,14 @@ hand-figure previously in `CLAUDE.md` (which is corrected to match this build).
 - `tools/test_pins.py`: **ALL PIN CHECKS PASSED (both boards)**.
 - `tools/adr_report.py --selftest`: **PASSED**.
 
-### Firmware binary SHA-256 (built from commit `507fd57`)
+### Firmware binary SHA-256 — V1–V8 build (commit `507fd57`, PRETRIGGER_S 2.0 s)
 The flashable `firmware.hex` is the authoritative artefact. It is **reproducible**
 — rebuilding from a clone at a *different path* produced identical `.hex` hashes
 for the two envs re-tested (`adr_struct`, `syncmaster`). The `.elf` embeds
 absolute debug paths and is therefore **build-specific** (its hash changes with
-the build directory); it is listed for completeness only.
+the build directory); it is listed for completeness only. **These hashes are
+superseded by the V9 build below** for the four node images (the Sync Master image
+is byte-identical, as it depends on none of the V9 config).
 
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
@@ -278,6 +335,20 @@ the build directory); it is listed for completeness only.
 adr_tension `60e127fb…e39202d15`, syncmaster `82e8bd5a…9477902d`, adr_struct_fake
 `15cf7f53…eb58c488`, adr_tension_fake `7438dd3f…f2a796d0`.
 
+### Firmware binary SHA-256 — V9 build (the current reconciliation)
+Reproducible `.hex` of the five production images after the V9 config changes
+(3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm). `syncmaster` is
+unchanged from V1–V8 (same bytes), confirming the change set touches only the
+node images.
+
+| Env | SHA-256 of `firmware.hex` |
+|-----|---------------------------|
+| adr_struct | `902652b3ff256d58b4e7c39b3988af30b836e2d98ccc08215f97d24af0aedee9` |
+| adr_canopy | `9c0f006f7a3b9e977248e9f023b34337a1e5680631f39ff4989c6d0fd608d576` |
+| adr_extract | `3d7269d32e85807a989243a15dd01d33343d55cbdab0d3ad328f66d0e3f8cd05` |
+| adr_tension | `80be5a2a702238e12d0b14ebec607e5c469b9747121344fde0d0dc7b75a64900` |
+| syncmaster | `2d576c4dfbd374c62af61ecb566d75e3c75a6111b410a2e2d9ec019b60c573ac` |
+
 ---
 
 ## 4. The complete UNVERIFIED list — and the exact bench check that closes each
@@ -287,14 +358,16 @@ list but has **never been observed on hardware**. Each line names the one check
 that would retire it.
 
 1. **LoRa control packet layout** (`core/control_packet.h`, 14 bytes: magic
-   `0xAD`, command, u16 seq, f64 epoch, CRC-16/CCITT-FALSE). *Reconstruction
-   (Rule 10).* **Closes when:** the lost `SyncMaster.ino` is restored and the
-   wire bytes are reconciled byte-for-byte on both ends (the golden vectors are
-   the fixture to diff against).
-2. **LoRa radio parameters** (`config.h`: 919.9 MHz, 500 kHz BW, 14 dBm, 2.0 dBi
-   / 0.5 dB placeholders, 1 % duty, 1000 ms beacon). **Closes when:** band edges,
-   power, antenna gain and any duty limit are confirmed against the current ACMA
-   LIPD determination and any Defence frequency clearance, and link range is
+   `0xAD`, command, u16 seq, f64 epoch, CRC-16/CCITT-FALSE). **RESOLVED (V9):**
+   the reference `SyncMaster.ino` is restored and the wire bytes are reconciled
+   **byte-for-byte** on both ends (5-vector diff identical; `test_golden_vectors`
+   is the fixture). The reference is committed frozen in `reference/firmware/`.
+   Remaining UNVERIFIED only in that no real RFM95W has sent/received a frame.
+2. **LoRa radio parameters** (`config.h`: 919.9 MHz, 500 kHz BW, **20 dBm** (V9
+   owner decision, matching the reference; needs the RFM95W PA_BOOST/PaDac path),
+   2.0 dBi / 0.5 dB placeholders, 1 % duty, 1000 ms beacon). **Closes when:** band
+   edges, power, antenna gain and any duty limit are confirmed against the current
+   ACMA LIPD determination and any Defence frequency clearance, and link range is
    measured on the bench at 500 kHz.
 3. **RFM95W driver** (`drivers/rfm95_radio`) is a stub — no SX127x register init.
    **Closes when:** the register init is written against the SX127x datasheet and
@@ -352,6 +425,12 @@ that would retire it.
     wall clock). **Closes when:** a real power-cut during logging is timed.
 18. **`kNodeIndex`** in `main.cpp` is a `0` placeholder. **Closes when:** the
     per-unit id/index comes from the SD calibration file (open question #9).
+19. **Trigger noise immunity (fire-on-first, added V9).** The trigger now fires on
+    the first over-threshold sample (reference behaviour; no 2-sample deglitch), so
+    a single glitch sample ≥ the threshold will start a capture. Host-tested for
+    correctness, but real-sensor noise behaviour is unknown. **Closes when:** a
+    bench run with live sensors shows no spurious triggers; if it is a problem,
+    reconsider a short confirmation window (noting it would delay t0).
 
 ---
 
@@ -360,9 +439,10 @@ that would retire it.
 These are design choices currently taken on faith; none is tested because the
 authority for each lives outside this repo.
 
-- **The 14-byte control-packet shape is correct.** It is a reconstruction of the
-  lost `SyncMaster.ino`. If the real sketch differs, both ends change together
-  (Rule 10).
+- **The 14-byte control-packet shape is correct.** No longer an assumption: it is
+  reconciled **byte-for-byte** against the restored `SyncMaster.ino` (V9), which is
+  committed in `reference/firmware/`. If the sketch is ever revised, both ends
+  change together (Rule 10).
 - **The KiCad CSVs are the current wiring.** The whole pin layer trusts
   `hardware/*.csv`; if the boards were re-spun, the CSVs (and then `board_pins.h`)
   must be refreshed.
@@ -382,18 +462,18 @@ authority for each lives outside this repo.
 
 ## 6. Open questions for the user
 
-1. **Reference sketches.** The KiCad lists are restored; the lost `ADR_Firmware/`
-   and `SyncMaster/` sketches are not. They are needed to freeze the
-   control-packet layout (and confirm pre/post-trigger windows) — can they be
-   provided?
+1. **Reference sketches — RESTORED.** The KiCad lists and the reference sketches
+   (`ADR_Firmware.ino`, `SyncMaster.ino`, `config.h`, `RingBuffer.h`) are now in
+   the repo (`reference/firmware/`); the control-packet layout and the pre/post
+   windows have been reconciled against them (V9). Nothing outstanding here.
 2. **ACMA / Defence clearance** for the 915–928 MHz link: confirm frequency,
    power, antenna gain and any duty limit before anyone transmits.
 3. **node_id strings and the SD calibration file format** (open question #9):
    what are the exact per-unit ids and the calibration-file schema?
 4. **Log file naming / rotation and tail recovery** after power loss on impact
    (open question #10).
-5. **Pre/post-trigger durations** — is `PRETRIGGER_S = 2.0 s` and the post-trigger
-   window what the drop test needs (open question #8)?
+5. **Pre/post-trigger durations** — RESOLVED (V9): set to the reference 3.0 s /
+   12.0 s. Confirm the drop test is happy with the 3.0 s pre-window's RAM cost.
 6. **Does the V1–V8 mapping match your eight validation prompts?** V1–V3 (the
    early rounds) are reconstructed from the commit history; if a validation
    prompt mapped to a different round, tell me which and I will re-split.

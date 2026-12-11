@@ -17,24 +17,21 @@ bool TriggerEngine::onResultantG(double t_s, float resultant_g,
                                  TriggerEvent& ev) {
   if (!armed_ || fired_) return false;
   if (cfg_.g_threshold <= 0.0f) return false;
-  if (resultant_g < cfg_.g_threshold) {
-    g_run_ = 0;  // crossing must be CONSECUTIVE (debounce)
-    return false;
-  }
-  const std::uint16_t need = cfg_.debounce_samples ? cfg_.debounce_samples : 1;
-  if (++g_run_ < need) return false;
+  if (resultant_g < cfg_.g_threshold) return false;  // below threshold
+  // Time-based debounce lockout (reference scheme): suppress a crossing that
+  // falls within `debounce_s` of the previous one. Seeded far in the past by
+  // arm(), so the first crossing fires immediately.
+  if (t_s - last_cross_t_s_ <= cfg_.debounce_s) return false;
+  last_cross_t_s_ = t_s;
   return fire(TriggerSource::GThreshold, t_s, resultant_g, ev);
 }
 
 bool TriggerEngine::onTensionKn(double t_s, float kN, TriggerEvent& ev) {
   if (!armed_ || fired_) return false;
   if (cfg_.kn_threshold <= 0.0f) return false;
-  if (kN < cfg_.kn_threshold) {
-    kn_run_ = 0;  // debounce: reset the run on any sub-threshold sample
-    return false;
-  }
-  const std::uint16_t need = cfg_.debounce_samples ? cfg_.debounce_samples : 1;
-  if (++kn_run_ < need) return false;
+  if (kN < cfg_.kn_threshold) return false;  // below threshold
+  if (t_s - last_cross_t_s_ <= cfg_.debounce_s) return false;  // lockout
+  last_cross_t_s_ = t_s;
   return fire(TriggerSource::KnThreshold, t_s, kN, ev);
 }
 

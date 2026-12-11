@@ -77,11 +77,11 @@ struct NodeOutcome {
 };
 
 struct NodeConfig {
-  float pretrigger_s = 2.0f;
-  float post_trigger_s = 10.0f;
-  float g_threshold = 3.0f;
-  float kn_threshold = 0.0f;
-  std::uint16_t debounce_samples = 2;
+  float pretrigger_s = 3.0f;
+  float post_trigger_s = 12.0f;
+  float g_threshold = 2.5f;
+  float kn_threshold = 5.0f;
+  std::uint16_t debounce_ms = 50;  // time-based trigger debounce (reference)
   // Default configuration drawn from config.h (role thresholds / windows).
   static NodeConfig defaultConfig();
 };

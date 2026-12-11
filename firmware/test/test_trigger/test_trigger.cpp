@@ -85,39 +85,41 @@ void test_disabled_threshold_never_fires() {
   TEST_ASSERT_FALSE(t.onResultantG(1.0, 100.0f, ev));
 }
 
-void test_debounce_needs_consecutive_samples() {
+// Reference time-based debounce: the FIRST over-threshold sample fires
+// immediately (no 2-sample confirmation — the reference has no spike deglitch).
+void test_g_fires_on_first_over_threshold_sample() {
   TriggerConfig c = cfg();
-  c.debounce_samples = 3;  // must stay over threshold for 3 samples
+  c.debounce_s = 0.050;  // 50 ms re-trigger lockout (reference)
   TriggerEngine t(c);
   t.arm();
   TriggerEvent ev;
-  TEST_ASSERT_FALSE(t.onResultantG(1.0, 5.0f, ev));  // run 1
-  TEST_ASSERT_FALSE(t.onResultantG(1.1, 5.0f, ev));  // run 2
-  TEST_ASSERT_TRUE(t.onResultantG(1.2, 5.0f, ev));   // run 3 -> fire
-  TEST_ASSERT_EQUAL_DOUBLE(1.2, ev.t_s);             // fires on the confirming sample
+  TEST_ASSERT_FALSE(t.onResultantG(1.0, 2.0f, ev));  // below 3 g -> no fire
+  TEST_ASSERT_TRUE(t.onResultantG(1.1, 3.1f, ev));   // first crossing fires now
+  TEST_ASSERT_EQUAL_DOUBLE(1.1, ev.t_s);
+  TEST_ASSERT_EQUAL(static_cast<int>(TriggerSource::GThreshold),
+                    static_cast<int>(ev.source));
 }
 
-void test_debounce_rejects_single_spike() {
+// A long debounce window must NOT delay the first crossing (the lockout is
+// seeded in the past by arm()). This pins the gate's initialisation.
+void test_long_debounce_does_not_delay_first_crossing() {
   TriggerConfig c = cfg();
-  c.debounce_samples = 2;  // a one-sample glitch must not fire
+  c.debounce_s = 10.0;  // huge lockout
   TriggerEngine t(c);
   t.arm();
   TriggerEvent ev;
-  TEST_ASSERT_FALSE(t.onResultantG(1.0, 50.0f, ev));  // spike, run 1
-  TEST_ASSERT_FALSE(t.onResultantG(1.1, 0.5f, ev));   // drops below -> run reset
-  TEST_ASSERT_FALSE(t.onResultantG(1.2, 50.0f, ev));  // run 1 again
-  TEST_ASSERT_TRUE(t.onResultantG(1.3, 50.0f, ev));   // run 2 -> fire
-  TEST_ASSERT_FALSE(t.fired() && ev.t_s != 1.3);      // fired at the sustained pair
+  TEST_ASSERT_TRUE(t.onResultantG(0.001, 9.0f, ev));  // still fires immediately
+  TEST_ASSERT_EQUAL_DOUBLE(0.001, ev.t_s);
 }
 
-void test_tension_debounce() {
-  TriggerConfig c = cfg();
-  c.debounce_samples = 2;
+void test_tension_fires_on_first_over_threshold_sample() {
+  TriggerConfig c = cfg();  // kn_threshold 10 kN
+  c.debounce_s = 0.050;
   TriggerEngine t(c);
   t.arm();
   TriggerEvent ev;
-  TEST_ASSERT_FALSE(t.onTensionKn(1.0, 20.0f, ev));  // run 1
-  TEST_ASSERT_TRUE(t.onTensionKn(1.1, 20.0f, ev));   // run 2 -> fire
+  TEST_ASSERT_FALSE(t.onTensionKn(1.0, 9.9f, ev));  // below -> no fire
+  TEST_ASSERT_TRUE(t.onTensionKn(1.1, 20.0f, ev));  // first crossing fires
   TEST_ASSERT_EQUAL(static_cast<int>(TriggerSource::KnThreshold),
                     static_cast<int>(ev.source));
 }
@@ -130,8 +132,8 @@ int main(int, char**) {
   RUN_TEST(test_tension_threshold);
   RUN_TEST(test_radio_and_manual);
   RUN_TEST(test_disabled_threshold_never_fires);
-  RUN_TEST(test_debounce_needs_consecutive_samples);
-  RUN_TEST(test_debounce_rejects_single_spike);
-  RUN_TEST(test_tension_debounce);
+  RUN_TEST(test_g_fires_on_first_over_threshold_sample);
+  RUN_TEST(test_long_debounce_does_not_delay_first_crossing);
+  RUN_TEST(test_tension_fires_on_first_over_threshold_sample);
   return UNITY_END();
 }

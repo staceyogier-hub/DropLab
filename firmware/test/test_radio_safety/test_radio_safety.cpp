@@ -45,7 +45,7 @@ struct FakeRadio {
 static NodeController readyController() {
   NodeConfig cfg = NodeConfig::defaultConfig();
   cfg.g_threshold = 3.0f;
-  cfg.debounce_samples = 2;
+  cfg.debounce_ms = 50;
   cfg.post_trigger_s = 10.0f;
   NodeController c(cfg);
   c.setSensorsHealthy(true);

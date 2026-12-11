@@ -117,11 +117,15 @@ constexpr bool kLoraCrcOn = true;
 constexpr bool kLoraLowDataRateOpt = false;              // not needed at SF7/500k
 // TX power (conducted, at the SX1276 PA). EIRP = this + antenna gain - cable loss
 // must stay <= 30 dBm (1 W) and the PSD <= 25 mW in any 3 kHz for the 915-928
-// digital-modulation class-licence rows. 14 dBm (~25 mW) conducted + 2 dBi gives
-// ~16 dBm (~40 mW) EIRP — far under 1 W; see docs/radio-protocol.md for the full
-// sum. CONFIRM against the class licence and the fitted antenna. UNCONFIRMED -
-// ACMA LIPD.
-constexpr std::int8_t kLoraTxPowerDbm = 14;
+// digital-modulation class-licence rows. 20 dBm (~100 mW) conducted + 2 dBi -
+// 0.5 dB gives ~21.5 dBm (~141 mW) EIRP — still far under 1 W; see
+// docs/radio-protocol.md for the full sum. This matches the reference
+// SyncMaster.ino (LORA_TX_POWER 20) and is chosen for link margin on a
+// safety-critical trigger link. NOTE: +20 dBm requires the RFM95W PA_BOOST pin
+// and the PaDac high-power setting in the (still-unwritten) SX127x driver, and
+// raises TX current. CONFIRM against the class licence and the fitted antenna.
+// UNCONFIRMED - ACMA LIPD.
+constexpr std::int8_t kLoraTxPowerDbm = 20;
 // Fitted-antenna gain and feed loss, for the EIRP / PSD sum. Placeholder values
 // for a small 915 MHz whip + short pigtail; measure the real figures on the
 // built unit. UNCONFIRMED - ACMA LIPD.
@@ -171,14 +175,20 @@ constexpr double kHoldoverRateUncPpm = 0.2;      // +/-0.2 ppm residual rate err
 constexpr double kHoldoverDriftPpmPerS = 0.01;   // <=0.01 ppm/s frequency drift bound
 
 // --- Trigger / pre-trigger (Rule 7). Defaults; per-unit values may override. -
-constexpr float kPretriggerSeconds = 2.0f;   // PRETRIGGER_S history window
+constexpr float kPretriggerSeconds = 3.0f;   // PRETRIGGER_S history window (reference 3.0 s)
 constexpr float kRingSeconds = 0.25f;        // ISR->main queue depth (drain slack)
-constexpr float kTrigGThresholdDefault = 3.0f;   // resultant g (INDICATIVE)
-constexpr float kTrigKnThresholdDefault = 0.0f;  // kN; 0 disables by default
-// A threshold must hold for this many CONSECUTIVE samples before it fires, so a
-// single noisy sample cannot trigger a capture while a real event still does.
-constexpr std::uint16_t kTriggerDebounceSamples = 2;
-constexpr float kPostTriggerSeconds = 10.0f;  // keep logging this long post-trigger
+constexpr float kTrigGThresholdDefault = 2.5f;   // resultant g (reference default; SD may override)
+constexpr float kTrigKnThresholdDefault = 5.0f;  // kN (reference default; SD may override)
+// Time-based debounce (reference SyncMaster/ADR scheme): a threshold crossing
+// fires IMMEDIATELY; a further crossing within this window is suppressed. The
+// trigger engine is single-shot per arm (one trigger per capture, like the
+// reference's triggerT latch), so this is a re-trigger lockout, not a
+// confirmation delay. Consequence (intended, per the reference): a single
+// over-threshold sample DOES fire a capture — there is no 2-sample spike
+// deglitch. Validate noise immunity on real sensor data (see the UNVERIFIED
+// list).
+constexpr std::uint16_t kTriggerDebounceMs = 50;
+constexpr float kPostTriggerSeconds = 12.0f;  // keep logging this long post-trigger (reference 12.0 s)
 
 // --- Node application (state machine, power, watchdog) ---
 constexpr float kLowBatteryVolts = 3.3f;        // stop logging cleanly below this

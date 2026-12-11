@@ -10,14 +10,19 @@ the ADRs talk over a 915 MHz LoRa **control** link only (arm / trigger / sync / 
 It lives in `firmware/` as a self-contained PlatformIO project, separate from the DropLab analyser
 at the repo root (which keeps its own `CLAUDE.md`).
 
-> **Reconstruction note.** The original reference sketch (`ADR_Firmware/`, `SyncMaster/`) was lost
-> when a previous cloud container was replaced and has **not** been re-provided, so this project is
-> built to the written hardware spec, not ported from the sketch — there is no reference code in the
-> repo to "convert" or to fix for compilation. The authoritative **KiCad connection lists have since
-> been restored** (`hardware/ADR_carrier_connections.csv`, `hardware/SyncMaster_connections.csv`):
-> `include/board_pins.h` has been reconciled against them pin-by-pin and `tools/test_pins.py` keeps
-> it honest in `make test`. The control-packet shape (from the lost `SyncMaster.ino`) is still a
-> reconstruction (Rule 10). Nothing hardware-specific is invented (Rule 11).
+> **Reconciliation note.** The original reference sketches were lost when a previous cloud container
+> was replaced, so this project was built to the written hardware spec rather than ported. They have
+> since been **restored** and are committed frozen in `reference/firmware/` (`ADR_Firmware.ino`,
+> `SyncMaster.ino`, `config.h`, `RingBuffer.h`, `README.md`) as the Rule 10 / Rule 5 authority;
+> `reference/PROVENANCE.md` records the full reconciliation. The firmware matches the reference on
+> every shared contract (control packet proven byte-for-byte, CSV schema, state machine,
+> vz-negative-for-descent, pre-trigger ring, pin map, role/rate enums). Owner-decided divergences
+> (3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms time-based trigger, 20 dBm TX, host-side vz) were
+> applied 2026-12-11. The authoritative **KiCad connection lists** are also restored
+> (`hardware/*.csv`); `include/board_pins.h` is reconciled pin-by-pin and `tools/test_pins.py` keeps
+> it honest in `make test`. Note the reference sketches are **scaffolds** — `readImu`/`readGnss`/
+> `readHighG` are TODO stubs — so they are authority for the contract and tunables, not driver code.
+> Nothing hardware-specific is invented (Rule 11).
 
 ## Hard rules (do not violate)
 1. **No network code of any kind.** No Wi-Fi, Bluetooth, Ethernet, USB networking or cloud calls.
@@ -179,8 +184,8 @@ the type-4 write-latency records).
 
 Measured (host, simulated radio) from the LoRa suite: at the **500 kHz** default a 14-byte control
 packet's time-on-air (SF7/BW500/CR4-5, preamble 8, explicit header, CRC on) is **11.584 ms** and a
-22-byte reply **14.144 ms** (the formula is also anchored at BW125 = 46.336 ms); EIRP **15.5 dBm
-(35.5 mW)** and PSD **0.213 mW/3 kHz** are far under the ACMA 915-928 digital-modulation limits (1 W,
+22-byte reply **14.144 ms** (the formula is also anchored at BW125 = 46.336 ms); EIRP **21.5 dBm
+(141 mW)** and PSD **0.847 mW/3 kHz** are far under the ACMA 915-928 digital-modulation limits (1 W,
 25 mW/3 kHz), occupied band 919.65-920.15 MHz inside 915-928; arm / trigger / disarm each reach all
 11 nodes under a 30 %-loss link within the retransmit budget (**11/11, 11/11, 11/11**); a corrupted
 packet never arms or triggers; a single flipped bit, a valid-CRC-wrong-magic frame and a replayed
@@ -272,17 +277,19 @@ into DTCM, so it is lower than earlier hand-figures.
 
 | Env | FLASH used | RAM2 used | RAM2 free | ring + pre-trigger (RAM2) | RAM1 free (stack) |
 |-----|-----------|-----------|-----------|---------------------------|-------------------|
-| adr_struct (500 Hz) | 148,476 | 75,520 | 448,768 (85.6%) | ring 126×56 + hist 1000×56 = 63,056 B | 350,240 (66.8%) |
-| adr_canopy (2000 Hz) | 148,476 | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 350,240 (66.8%) |
-| adr_extract (2000 Hz) | 148,476 | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 350,240 (66.8%) |
-| adr_tension (2000 Hz) | 151,548 | 156,512 | 367,776 (70.1%) | ring 501×32 + hist 4000×32 = 144,032 B | 350,176 (66.8%) |
+| adr_struct (500 Hz) | 148,476 | 103,520 | 420,768 (80.3%) | ring 126×56 + hist 1500×56 = 91,056 B | 350,208 (66.8%) |
+| adr_canopy (2000 Hz) | 148,476 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 350,208 (66.8%) |
+| adr_extract (2000 Hz) | 148,476 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 350,208 (66.8%) |
+| adr_tension (2000 Hz) | 151,548 | 220,512 | 303,776 (57.9%) | ring 501×32 + hist 6000×32 = 208,032 B | 350,144 (66.8%) |
 | syncmaster | 91,132 | 12,416 | 511,872 (97.6%) | none | 408,928 (78.0%) |
 
-**Pre-trigger sizing, 2000 Hz roles:** the history window is `rate × PRETRIGGER_S` = `2000 × 2.0` =
-4000 samples; the ring is `rate × 0.25 s` (≥64) for SD write-latency bursts only. The worst case
-(canopy/extract, 56-byte MotionSample) leaves **49.5 % of RAM2 free** (259,744 B) and ~67 % of RAM1
-free — comfortably above the 30 % target. The tension role leaves 70 % of RAM2. `PRETRIGGER_S` and
-the ring seconds are tunables in `config.h`.
+**Pre-trigger sizing, 2000 Hz roles:** the history window is `rate × PRETRIGGER_S` = `2000 × 3.0` =
+6000 samples (reference value; raised from 2.0 s on 2026-12-11 to match the restored reference —
+see `reference/PROVENANCE.md`); the ring is `rate × 0.25 s` (≥64) for SD write-latency bursts only.
+The worst case (canopy/extract, 56-byte MotionSample) leaves **28.2 % of RAM2 free** (147,744 B) and
+~67 % of RAM1 free — just under the self-imposed 30 % guideline but ~147 KB in absolute terms, an
+accepted trade for the longer pre-event window. The tension role leaves 58 % of RAM2. `PRETRIGGER_S`
+and the ring seconds are tunables in `config.h`.
 
 ## Folder layout
 ```
@@ -335,14 +342,17 @@ from the role flag.
 `node_id, t_s, ax_g, ay_g, az_g, roll_deg, pitch_deg, yaw_deg, alt_m, vz_mps, tension_kN`
 - `t_s` on the common synchronised timebase; `vz` negative for descent; `tension_kN` blank for
   non-load-link nodes. The node logs raw sensor values; the converter derives `roll/pitch/yaw` and
-  `vz` (fusion stays off the node — to be confirmed).
+  `vz` (fusion stays off the node — **decided host-side**, 2026-12-11, open question #5: keeps the
+  real-time path lean per Rule 3 and preserves the raw inputs; the reference's on-node vz path was an
+  unimplemented TODO).
 
 ## What is real vs skeleton
 - **Real + host-tested (the core):** `core/` — SPSC ring buffer with overrun counting, pre-trigger
   history window, sample scheduler (native `ManualSampleScheduler`), the **disciplined `Timebase`**
   (PPS/beacon least-squares fit with outlier rejection, holdover with growing error bound, and an
   UNLOCKED/BEACON/GNSS/HOLDOVER state machine whose changes are logged — Rule 6), the **trigger
-  engine** (G/kN/radio/manual with consecutive-sample debounce), the **node capture state machine**
+  engine** (G/kN/radio/manual, fires on the first over-threshold sample with a time-based re-trigger
+  debounce, matching the reference), the **node capture state machine**
   (`core/node_state.h`: IDLE/CONFIG/ARMED/LOGGING/POST/OFFLOAD, arm refusals, pre/post-trigger
   windows, re-arm-onto-fresh-file), the **watchdog stall detector** (`core/watchdog.h`, timing model
   for the HW watchdog), the **calibration store** (`core/calibration.h`, SD text format — Rule 8),
@@ -388,24 +398,31 @@ from the role flag.
 > reconciled to them pin-by-pin and `tools/test_pins.py` (in `make test`) fails on any drift — but the
 > match is on paper only; no net has been continuity-checked on a physical board yet.
 
-- **LoRa control packet** (`core/control_packet.h`) is a **reconstruction** (magic `0xAD`, command,
-  u16 sequence, u64 epoch, CRC-16/CCITT-FALSE = 14 bytes). The authoritative layout is fixed in the
-  lost `SyncMaster.ino` (Rule 10); this must be reconciled byte-for-byte, both ends together, once it
-  is restored. (`app/radio_protocol` and the old `hal::ControlPacket` were removed; the codec now
-  lives in `core/`.)
+- **LoRa control packet** (`core/control_packet.h`) is now **reconciled byte-for-byte** against the
+  restored reference `SyncMaster.ino` (Rule 10): magic `0xAD`, command, u16 sequence (LE), u64 epoch
+  (`memcpy` LE), CRC-16/CCITT-FALSE over bytes 0-11 (LE) = 14 bytes. Proven identical by a 5-vector
+  (A/T/S/P/D) diff of `encode()` vs the reference `broadcast()` and pinned by `test_golden_vectors`;
+  the reference is committed frozen in `reference/firmware/SyncMaster.ino` (see
+  `reference/PROVENANCE.md`). Open question #2 is closed for the command packet. The **0xAE reply /
+  roll-call** path is this firmware's own extension (the reference node never transmits); it is kept
+  by owner decision and is not part of the reference contract. (`app/radio_protocol` and the old
+  `hal::ControlPacket` were removed; the codec now lives in `core/`.)
 - **LoRa radio parameters** (`config.h`: `kLoraFrequencyHz` 919.9 MHz, `kLoraBandwidthHz` **500 kHz**,
-  `kLoraTxPowerDbm` 14, `kLoraAntennaGainDbi` 2.0 / `kLoraCableLossDb` 0.5 **placeholders**,
-  `kLoraDutyCyclePercent` 1, `kLoraBeaconPeriodMs` 1000) are all marked `UNCONFIRMED - ACMA LIPD` —
-  confirm band edges, power, antenna gain and any duty limit against the current determination (and any
-  Defence frequency clearance) before transmitting. Computed from these values (`test_spectrum`,
-  `docs/radio-protocol.md`): EIRP 15.5 dBm (35.5 mW) ≪ 1 W, PSD 0.213 mW/3 kHz ≪ 25 mW/3 kHz, occupied
+  `kLoraTxPowerDbm` **20** (owner decision 2026-12-11, matching the reference's 20 dBm for link margin;
+  needs the RFM95W PA_BOOST/PaDac path in the unwritten driver), `kLoraAntennaGainDbi` 2.0 /
+  `kLoraCableLossDb` 0.5 **placeholders**, `kLoraDutyCyclePercent` 1, `kLoraBeaconPeriodMs` 1000) are
+  all marked `UNCONFIRMED - ACMA LIPD` — confirm band edges, power, antenna gain and any duty limit
+  against the current determination (and any Defence frequency clearance) before transmitting.
+  Computed from these values (`test_spectrum`, `docs/radio-protocol.md`): EIRP 21.5 dBm (141 mW) ≪ 1 W
+  (8.5 dB under), PSD 0.847 mW/3 kHz ≪ 25 mW/3 kHz (~29× under), occupied
   919.65-920.15 MHz inside 915-928 — well within the ACMA 915-928 **digital-modulation** rows.
   **Finding:** the 1 Hz SYNC beacon is ~1.158 % duty at 500 kHz, which exceeds the self-imposed
   `kLoraDutyCyclePercent = 1`; the 915-928 digital-modulation rows impose **no** mandatory duty limit,
   so the 1 % is advisory — raise it or slow the beacon if a hard duty budget is imposed. The 500 kHz
   default (was 125 kHz) trades ~6 dB link budget for ~4× lower airtime/duty and lower PSD; re-evaluate
-  range on the bench. The 14-byte command layout is still a reconstruction (Rule 10); `test_golden_vectors`
-  pins the exact wire bytes both ends must agree on.
+  range on the bench (owner kept 919.9 MHz + BW500 and raised power to 20 dBm rather than reverting to
+  the reference's 125 kHz). The 14-byte command layout is now reconciled against the reference (Rule
+  10, above); `test_golden_vectors` pins the exact wire bytes both ends must agree on.
 - **`drivers/rfm95_radio`** is a stub (no SX127x register init). **`app/node_watchdog`** programs
   WDOG1 from the framework `imxrt.h` register map but has **not been run on hardware** this session;
   its timing is host-modelled by `core/watchdog.h` only. **`drivers/battery_adc`** uses `analogRead`
@@ -515,14 +532,15 @@ from the role flag.
   real sensor drivers, the SD card and the actual converter rate remain UNVERIFIED on hardware.
 
 ## Open questions (resolve before writing drivers / freezing the log format)
-1. **Reference files** — the connection lists are **restored** (`hardware/*.csv`, board_pins reconciled
-   + `tools/test_pins.py` in the gate). Still missing: the reference sketches `ADR_Firmware/` and
-   `SyncMaster/` (needed to freeze the control-packet layout, OQ #2).
-2. **Sync packet layout** — field order, sizes, endianness, any CRC/nonce in `SyncMaster.ino`. The
-   repo's `core/control_packet.h` is a 14-byte reconstruction and must be reconciled against it.
-   Also confirm the **LoRa radio parameters** (frequency / power / duty cycle in `config.h`) against
-   the Australian 915 MHz class licence (ACMA LIPD), and the **node-id → roll-call index** mapping
-   (`kNodeIndex`, open question #9).
+1. **Reference files — RESTORED.** The reference sketches and config are committed in
+   `reference/firmware/` and the connection lists in `hardware/*.csv`; `reference/PROVENANCE.md` holds
+   the reconciliation. Nothing outstanding here.
+2. **Sync packet layout — RESOLVED.** `core/control_packet.h` is reconciled **byte-for-byte** against
+   the restored `SyncMaster.ino` (5-vector diff identical, pinned by `test_golden_vectors`). The
+   **LoRa radio parameters** were decided with the owner (919.9 MHz, BW500, 20 dBm) but remain
+   `UNCONFIRMED - ACMA LIPD` until checked against the class licence (and any Defence clearance). The
+   **node-id → roll-call index** mapping (`kNodeIndex`, OQ #9) is still open (naming convention now
+   known from the reference: `PLT-*`, `LOAD-*`, `CANOPY`, `EXTRACT`).
 3. **ADS1220 multi-channel — RESOLVED** (see **Sampling architecture**): the DRDY falling edge is the
    sample clock on force nodes (timestamp + read in the interrupt); the 5-channel TENSION node uses a
    common external clock on pin 33 with channel-0 DRDY (pin 15) as the shared sample clock, an
@@ -531,8 +549,12 @@ from the role flag.
    flags rows and raises a fault if a channel falls out of step. Pin choices and whether the ADS1220
    needs a register setting to accept an external clock remain **UNVERIFIED** (datasheet question
    outstanding — not guessed, Rule 11).
-4. **GNSS velocity convention** — NEO-M9N UBX `velD` sign vs "vz negative for descent".
-5. **Attitude** — confirm roll/pitch/yaw are derived on the host converter, not fused on the node.
+4. **GNSS velocity convention — RESOLVED.** The reference logs `vz = -vDown` (descent negative),
+   matching the DropLab schema and this firmware. The host converter applies the same sign.
+5. **Attitude / vz — RESOLVED (host-side).** Decided 2026-12-11: roll/pitch/yaw **and** vz are
+   derived on the host converter, not fused on the node (keeps the sampling path lean per Rule 3,
+   preserves the raw inputs). The reference computed vz on the node but its sensor feeds were TODO
+   stubs; attitude was a zero-stub in both.
 6. **Sensor libraries** — which libraries for ADXL375, ISM330DHCX, BMP390, NEO-M9N, RFM95W (each to
    be pinned, not guessed). `SdFat@2.3.1` is chosen for SD; the ADS1220 is driven register-level (no
    library) from the supplied datasheet detail.
@@ -541,10 +563,13 @@ from the role flag.
    arm/trigger/sync/disarm. The RFM95W is on **SPI1** (its own bus, main-loop only); the sampled
    sensors keep **SPI** (sampling-interrupt only, once armed), so radio traffic never contends with
    the sample path.
-8. **Pre/post-trigger windows** — confirm `PRETRIGGER_S` (currently 2.0 s history) and the
-   post-trigger duration. The ISR→main ring is now sized separately for write-latency only
-   (`kRingSeconds`, 0.25 s); confirm both against the reference.
-9. **node_id naming & SD calibration file** — exact node-id strings and the calibration file format.
+8. **Pre/post-trigger windows — RESOLVED.** Set to the reference values 2026-12-11: `PRETRIGGER_S`
+   3.0 s, `POSTTRIGGER_S` 12.0 s. The ISR→main ring is sized separately for write-latency only
+   (`kRingSeconds`, 0.25 s). (RAM2-free impact on the 2000 Hz roles is documented in the size table.)
+9. **node_id naming & SD calibration file** — convention now known from the reference (`PLT-FL/FR/RL/RR`,
+   `LOAD-FL/../LOAD-CT`, `CANOPY`, `EXTRACT`; TENSION emits one id per sling leg). Still open: whether
+   the 11-entry roll-call placeholders (`ADR-01..11`) should be renamed to this scheme, and the exact
+   SD calibration file format.
 10. **Log file naming / rotation** and tail recovery after power loss on impact.
 11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
     sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;

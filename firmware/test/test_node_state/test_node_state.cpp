@@ -30,7 +30,7 @@ static NodeConfig gcfg() {
   NodeConfig c = NodeConfig::defaultConfig();
   c.g_threshold = 3.0f;
   c.kn_threshold = 5.0f;  // enable the tension trigger for the tests
-  c.debounce_samples = 2;
+  c.debounce_ms = 50;
   c.post_trigger_s = 10.0f;
   return c;
 }
@@ -98,22 +98,23 @@ void test_arm_opens_fresh_indexed_file() {
   TEST_ASSERT_EQUAL_UINT32(1, c.arm().file_index);
 }
 
-void test_g_trigger_debounced_flush_and_log() {
+void test_g_trigger_fires_on_first_sample_flush_and_log() {
   NodeController c = ready(gcfg());
   c.arm();
-  const float hi[3] = {5.0f, 0.0f, 0.0f};  // resultant 5 g, over 3 g threshold
-  const float g = resultantG(hi);
-  // Debounce 2: one sample over threshold must NOT fire yet.
-  NodeOutcome o1 = c.onSample(100.0, g, true, 0.0f, false);
-  TEST_ASSERT_FALSE(o1.write_trigger);
+  // A sub-threshold sample does not fire and stays ARMED (history rolling).
+  const float lo[3] = {2.0f, 0.0f, 0.0f};  // resultant 2 g, under 3 g
+  NodeOutcome o0 = c.onSample(99.9, resultantG(lo), true, 0.0f, false);
+  TEST_ASSERT_FALSE(o0.write_trigger);
   TEST_ASSERT_EQUAL(static_cast<int>(NodeState::Armed),
                     static_cast<int>(c.state()));
-  // Second consecutive over-threshold sample fires.
-  NodeOutcome o2 = c.onSample(100.0005, g, true, 0.0f, false);
-  TEST_ASSERT_TRUE(o2.flush_pretrigger);
-  TEST_ASSERT_TRUE(o2.write_trigger);
+  // Reference time-based debounce: the FIRST over-threshold sample fires,
+  // flushes the pre-trigger history and goes LOGGING (no 2-sample wait).
+  const float hi[3] = {5.0f, 0.0f, 0.0f};  // resultant 5 g, over 3 g threshold
+  NodeOutcome o1 = c.onSample(100.0, resultantG(hi), true, 0.0f, false);
+  TEST_ASSERT_TRUE(o1.flush_pretrigger);
+  TEST_ASSERT_TRUE(o1.write_trigger);
   TEST_ASSERT_EQUAL(static_cast<int>(TriggerSource::GThreshold),
-                    static_cast<int>(o2.trigger.source));
+                    static_cast<int>(o1.trigger.source));
   TEST_ASSERT_EQUAL(static_cast<int>(NodeState::Logging),
                     static_cast<int>(c.state()));
 }
@@ -125,9 +126,8 @@ void test_post_trigger_window_length() {
   c.arm();
   const float hi[3] = {5.0f, 0.0f, 0.0f};
   const float g = resultantG(hi);
-  c.onSample(1000.0, g, true, 0.0f, false);
-  c.onSample(1000.0005, g, true, 0.0f, false);  // trigger at t ~= 1000.0005
-  const double t_trig = 1000.0005;
+  c.onSample(1000.0, g, true, 0.0f, false);  // fires on this first sample
+  const double t_trig = 1000.0;
   // Still logging just before the window closes.
   c.onTime(t_trig + 9.999);
   TEST_ASSERT_EQUAL(static_cast<int>(NodeState::Logging),
@@ -154,19 +154,18 @@ void test_pretrigger_window_length_matches_config() {
 void test_tension_spike_on_channel3_triggers() {
   // TENSION node: only channel 3 spikes; the others read zero. The max across
   // channels must still cross the threshold and fire the node.
-  NodeController c = ready(gcfg());  // kn_threshold 5 kN, debounce 2
+  NodeController c = ready(gcfg());  // kn_threshold 5 kN, 50 ms debounce
   c.arm();
   float kN[5] = {0.0f, 0.0f, 0.0f, 9.9f, 0.0f};
   std::uint8_t which = 0;
   const float mx = maxTensionKn(kN, 5, which);
   TEST_ASSERT_EQUAL_UINT8(3, which);
   TEST_ASSERT_FLOAT_WITHIN(1e-4, 9.9f, mx);
+  // Fire-on-first (reference): a single over-threshold tension sample fires.
   NodeOutcome o1 = c.onSample(5.0, 0.0f, false, mx, true);
-  TEST_ASSERT_FALSE(o1.write_trigger);  // debounce
-  NodeOutcome o2 = c.onSample(5.0005, 0.0f, false, mx, true);
-  TEST_ASSERT_TRUE(o2.write_trigger);
+  TEST_ASSERT_TRUE(o1.write_trigger);
   TEST_ASSERT_EQUAL(static_cast<int>(TriggerSource::KnThreshold),
-                    static_cast<int>(o2.trigger.source));
+                    static_cast<int>(o1.trigger.source));
   TEST_ASSERT_EQUAL(static_cast<int>(NodeState::Logging),
                     static_cast<int>(c.state()));
 }
@@ -294,7 +293,7 @@ int main(int, char**) {
   RUN_TEST(test_arm_refused_when_sensor_missing);
   RUN_TEST(test_arm_refused_card_and_battery);
   RUN_TEST(test_arm_opens_fresh_indexed_file);
-  RUN_TEST(test_g_trigger_debounced_flush_and_log);
+  RUN_TEST(test_g_trigger_fires_on_first_sample_flush_and_log);
   RUN_TEST(test_post_trigger_window_length);
   RUN_TEST(test_pretrigger_window_length_matches_config);
   RUN_TEST(test_tension_spike_on_channel3_triggers);

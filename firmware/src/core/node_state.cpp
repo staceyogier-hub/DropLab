@@ -11,7 +11,7 @@ NodeConfig NodeConfig::defaultConfig() {
   c.post_trigger_s = config::kPostTriggerSeconds;
   c.g_threshold = config::kTrigGThresholdDefault;
   c.kn_threshold = config::kTrigKnThresholdDefault;
-  c.debounce_samples = config::kTriggerDebounceSamples;
+  c.debounce_ms = config::kTriggerDebounceMs;
   return c;
 }
 
@@ -21,7 +21,7 @@ NodeController::NodeController(const NodeConfig& cfg) : cfg_(cfg) {
   tc.kn_threshold = cfg_.kn_threshold;
   tc.radio_enabled = true;
   tc.manual_enabled = true;
-  tc.debounce_samples = cfg_.debounce_samples;
+  tc.debounce_s = static_cast<double>(cfg_.debounce_ms) / 1000.0;
   trigger_.setConfig(tc);
 }
 

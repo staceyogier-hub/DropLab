@@ -183,10 +183,10 @@ config guard, **not** a legal determination.
 | Bandwidth | **500 kHz** |
 | Spreading factor | SF7 |
 | Coding rate | 4/5 |
-| TX power (conducted) | 14 dBm (25.1 mW) |
+| TX power (conducted) | 20 dBm (100 mW) |
 | Antenna gain / cable loss | 2.0 dBi / 0.5 dB *(placeholders)* |
-| **EIRP** | **15.5 dBm (35.5 mW)** |
-| **PSD** (EIRP × 3 kHz / occupied BW) | **0.213 mW/3 kHz** |
+| **EIRP** | **21.5 dBm (141 mW)** |
+| **PSD** (EIRP × 3 kHz / occupied BW) | **0.847 mW/3 kHz** |
 | Occupied band (centre ± BW/2) | 919.650 – 920.150 MHz |
 | Time-on-air, 14 B command | **11.584 ms** |
 | Time-on-air, 22 B reply | **14.144 ms** |
@@ -199,8 +199,8 @@ transmitter** rows of the Australian LIPD class licence:
 
 | Limit (digital modulation) | Budget | Configured | Margin |
 |---|---|---|---|
-| EIRP | ≤ 1 W (30 dBm) | 15.5 dBm (35.5 mW) | ~14.5 dB under |
-| PSD | ≤ 25 mW / 3 kHz | 0.213 mW/3 kHz | ~117× under |
+| EIRP | ≤ 1 W (30 dBm) | 21.5 dBm (141 mW) | ~8.5 dB under |
+| PSD | ≤ 25 mW / 3 kHz | 0.847 mW/3 kHz | ~29× under |
 | Occupied bandwidth | inside 915–928 MHz | 919.65–920.15 MHz | > 0.6 MHz each edge |
 
 For reference, the licence's other rows are **frequency hopping** (≤ 1 W EIRP with
