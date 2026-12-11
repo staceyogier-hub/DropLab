@@ -14,12 +14,15 @@ it can be trusted.
 - **Reproduction:** `git clone … && git checkout 507fd57 && cd firmware &&
   make build-all && make test` (plus the two fake-sensor envs, see below).
 
-> **A note on "V1–V7".** The repository carries no `V1`…`V7` labels. The rounds
-> below are reconstructed, in order, from the git history and the findings
-> already recorded in `CLAUDE.md`. There are more than seven distinct rounds; I
-> have kept each separate rather than merge them to hit a count. If your own
-> V-numbering groups them differently, say so and I will renumber — the content
-> of each round is what matters here, not its index.
+> **A note on the V-numbering.** One `V#` per validation prompt, **eight** in
+> all (V1–V8). The repository carries no `V#` labels, so the rounds below are
+> reconstructed, in order, from the git history and the findings already recorded
+> in `CLAUDE.md`. The two early application-layer rounds (node application +
+> control link + ADS1220 driver, and the Sync Master + bus split + DRDY) are
+> folded into a single V3 to land on eight. If a particular validation prompt
+> mapped to a different round than shown here — especially the early ones
+> (V1–V3) — say which and I will re-split; the content of each round is fixed,
+> only the index moves.
 
 ---
 
@@ -49,32 +52,30 @@ is rejected; worst backward step across all transitions is **0 µs**.
 **Not on hardware:** the PPS-edge capture ISR, the DS3231 set path, and the
 beacon-carries-UTC plumbing are not written; the fit is driven by fake edges.
 
-### V3 — Capture state machine, triggers, calibration, console, control codec (commits `bc2fa4b`, `c2d683b`)
+### V3 — Node + Sync Master application layer (commits `bc2fa4b`, `c2d683b`, `89fe132`)
 **Checked:** the node capture state machine (IDLE/CONFIG/ARMED/LOGGING/POST/
 OFFLOAD, arm refusals, pre/post windows, re-arm onto a fresh file); the trigger
 engine (G/kN/radio/manual with consecutive-sample debounce); the SD calibration
 store (Rule 8); the console parser; the LoRa control packet codec + link
-(CRC-16 frame, sequence de-dup, roll-call); and the ADS1220 register/command/
-sign-extension helpers.
+(CRC-16 frame, sequence de-dup, roll-call); the ADS1220 register/command/
+sign-extension helpers; the Sync Master controller (absolute-UTC arm gating,
+arm/trigger/disarm interlocks, send-3×-under-one-sequence, transmit inhibit,
+0xAE roll-call, OLED model, boot-safe radio-off); the SPI/SPI1 bus split with a
+debug-build assertion trapping any main-loop SPI touch after arming; the
+force-node DRDY sample-clock model; and the once-a-second 5-channel data-ready
+cross-check.
 **Result:** `test_node_state`, `test_trigger`, `test_calibration`,
-`test_console`, `test_radio`, `test_ads1220` pass. **Not on hardware:** the
+`test_console`, `test_radio`, `test_ads1220`, `test_syncmaster`,
+`test_channel_sync`, `test_radio_logging` pass; the radio-during-logging suite
+shows an hour of beacon/roll-call traffic concurrent with 2000 Hz logging causing
+**zero** late/missed samples and zero overruns on SPI1, and misses when both are
+forced onto one bus (the bus split is load-bearing). **Not on hardware:** the
 control-packet layout is a reconstruction (Rule 10); ADS1220 register values are
-from the datasheet, not read back from a chip.
+from the datasheet, not read back from a chip; DRDY interrupt attach, START/SYNC
+skew, the ≥50 %-period read budget and the bus-guard assertion are all
+host-modelled.
 
-### V4 — Sync Master app, bus split, force-node DRDY (commit `89fe132`)
-**Checked:** the Sync Master controller (absolute-UTC arm gating, arm/trigger/
-disarm interlocks, send-3×-under-one-sequence, transmit inhibit, 0xAE roll-call,
-OLED model, boot-safe radio-off); the SPI/SPI1 bus split with a debug-build
-assertion trapping any main-loop SPI touch after arming; the force-node
-DRDY sample-clock model; and the once-a-second 5-channel data-ready cross-check.
-**Result:** `test_syncmaster`, `test_channel_sync`, `test_radio_logging` pass;
-the radio-during-logging suite shows an hour of beacon/roll-call traffic
-concurrent with 2000 Hz logging causing **zero** late/missed samples and zero
-overruns on SPI1, and misses when both are forced onto one bus (the bus split is
-load-bearing). **Not on hardware:** DRDY interrupt attach, START/SYNC skew, the
-≥50 %-period read budget, and the bus-guard assertion are all host-modelled.
-
-### V5 — Pin map vs KiCad connection lists (commit `0c82d42`)
+### V4 — Pin map vs KiCad connection lists (commit `0c82d42`)
 **Checked:** every `include/board_pins.h` constant against the restored KiCad
 connection lists for both boards (`hardware/ADR_carrier_connections.csv`,
 `hardware/SyncMaster_connections.csv`), via `tools/pins_from_csv.py` +
@@ -84,7 +85,7 @@ round also fixed the Sync Master radio bus (it is on the primary SPI, not SPI1).
 **Not on hardware:** CSV-confirmed on paper only — no net has been
 continuity-checked on a physical board.
 
-### V6 — Sampling-path timing audit (commit `173b183`)
+### V5 — Sampling-path timing audit (commit `173b183`)
 **Checked:** that the sample timestamp is taken in the ISR (not the loop); the
 32→64-bit `micros()` wrap extension; monotonic time across the wrap; and the
 Timebase model torn-read race (fixed with the double-buffer publish from V2).
@@ -94,7 +95,7 @@ proves the model swap is atomic. **Finding carried forward:** the
 sampling-interrupt NVIC priority is *not* set (both schedulers run at the Teensy
 default 128) — deliberately not guessed; must be chosen and bench-validated.
 
-### V7 — Radio protocol both ends + spectrum + node TX inhibit (commit `7341337`)
+### V6 — Radio protocol both ends + spectrum + node TX inhibit (commit `7341337`)
 **Checked:** typed-hex golden vectors (arm/trigger/sync + reply, byte-for-byte);
 six named safety behaviours; the spectrum/EIRP/PSD budget vs the ACMA LIPD
 915–928 MHz digital-modulation rows; the beacon-latency constant vs the airtime
@@ -109,7 +110,7 @@ on one beacon agree to 1.0 µs. **Not on hardware:** all airtimes and the agree
 figure are from the model; the RFM95W register init is still a stub; the fixed
 TX/RX processing delay is not in the latency constant.
 
-### V8 — End-to-end "what is sampled is what comes out" (commit `a43a8f9`)
+### V7 — End-to-end "what is sampled is what comes out" (commit `a43a8f9`)
 **Checked:** per role, known waveforms fed through the **real** sampling → ring →
 pre-trigger → trigger → `LogWriter` path (fake sensors), converted with
 `adr2csv.py`, and every CSV cell checked against sensor ground truth (column,
@@ -121,7 +122,7 @@ the header, and four fault paths (overrun, power-cut, corrupt byte, card-full).
 were found and fixed in this round (see §2). **Not on hardware:** fake waveform
 sensors; no real converter rate, no real card.
 
-### V9 — This pass: mutation testing + final verification (commit `507fd57`)
+### V8 — This pass: mutation testing + final verification (commits `507fd57`, `4da0d88`)
 **Checked (mutation testing):** twelve deliberate faults were injected one at a
 time; each was caught by the existing suite and then reverted. All twelve were
 caught — no test-coverage gaps were found, so no new tests were required for the
@@ -154,7 +155,7 @@ nothing has run on a Teensy.
 Each of these was a real defect in the firmware that the verification work
 surfaced. "Hardware effect" is what it would have done had it not been found.
 
-1. **Card-full / failed SD write was undetected** (found in V8).
+1. **Card-full / failed SD write was undetected** (found in V7).
    *Where:* `src/main.cpp` ignored the return of `LogWriter::begin()`,
    `Sampler::drainToWriter()` and `LogWriter::flush()`.
    *Hardware effect:* a card that filled mid-drop would have left the node in
@@ -165,7 +166,7 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    on a failed arm-time `begin()`, and stops the capture cleanly (best-effort
    footer, file closed, walk to IDLE) on a mid-capture failure.
 
-2. **Calibration provenance was an unverifiable flag** (found in V8).
+2. **Calibration provenance was an unverifiable flag** (found in V7).
    *Where:* the log header carried only a `calibration_in_use` bit, set merely
    because a node id had been loaded.
    *Hardware effect:* a capture scaled by default (wrong) calibration would look
@@ -175,7 +176,7 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    only when every active load channel has a real non-zero scale; `adr2csv.py`
    prints the zero/scale/id or a clear `UNCALIBRATED` line.
 
-3. **Node had no transmit inhibit** (found in V7).
+3. **Node had no transmit inhibit** (found in V6).
    *Where:* only the Sync Master could inhibit transmit; the node's 0xAE reply
    path went straight to the radio HAL.
    *Hardware effect:* a node could transmit a roll-call reply in or near an
@@ -185,7 +186,7 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    (survives a watchdog restart) and lifts it only once a valid master command is
    heard; receive is never gated. Proven by `test_radio_safety`.
 
-4. **Timebase model torn read** (found in V6).
+4. **Timebase model torn read** (found in V5).
    *Where:* the sampling ISR read the affine model while the main loop rewrote
    it field-by-field.
    *Hardware effect:* a sample taken mid-update could be stamped with a spliced
@@ -194,7 +195,7 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    buffer's SPSC doctrine; `test_model_publish_is_atomic`. *(Hardware-day item:
    the future PPS-edge driver must serialise its adopt against the beacon adopt.)*
 
-5. **Sync Master radio on the wrong bus** (found in V5).
+5. **Sync Master radio on the wrong bus** (found in V4).
    *Where:* `board_pins.h` had the Sync Master radio on SPI1.
    *Hardware effect:* the Sync Master (which samples nothing) would have driven
    the radio on pins that don't match its KiCad net — a board that could not talk
@@ -202,7 +203,7 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    *Fix:* reconciled to the primary SPI per `SyncMaster_connections.csv`; LED
    moved off pin 13.
 
-6. **Last `-Wformat-truncation` warning** (found and fixed in V9, this pass).
+6. **Last `-Wformat-truncation` warning** (found and fixed in V8, this pass).
    *Where:* `src/core/master_app.cpp:437`, `renderDisplay()` formatted the GNSS
    satellite count and timebase source with `%d` into a 22-byte (21 visible) OLED
    line; after the `"GNSS LOCK sat="` prefix only 8 bytes remained.
@@ -393,8 +394,9 @@ authority for each lives outside this repo.
    (open question #10).
 5. **Pre/post-trigger durations** — is `PRETRIGGER_S = 2.0 s` and the post-trigger
    window what the drop test needs (open question #8)?
-6. **Does "V1–V7" match the nine rounds above?** If your numbering differs, tell
-   me how to group them.
+6. **Does the V1–V8 mapping match your eight validation prompts?** V1–V3 (the
+   early rounds) are reconstructed from the commit history; if a validation
+   prompt mapped to a different round, tell me which and I will re-split.
 
 ---
 

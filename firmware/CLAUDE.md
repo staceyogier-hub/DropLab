@@ -322,7 +322,7 @@ firmware/
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md,
                      #   radio-protocol.md (LoRa control protocol: wire layout, CRC, sequence rules,
                      #   transmit inhibit, spectrum/EIRP/PSD, beacon latency, roll-call),
-                     #   verification-report.md (what V1..Vn checked + results, defects+fixes, the
+                     #   verification-report.md (what V1..V8 checked + results, defects+fixes, the
                      #   complete UNVERIFIED list with the bench check that closes each, binary hashes),
                      #   hardware-day.md (first power-up bench procedure, safest step first, per-role
                      #   3.3 V current budget)
