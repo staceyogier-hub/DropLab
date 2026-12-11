@@ -18,15 +18,16 @@ PY  ?= python3
 CXX ?= g++
 DEMO_DIR ?= demo
 
-.PHONY: build-all test test-unit roundtrip resample pins report-selftest demo size clean
+.PHONY: build-all test test-unit roundtrip resample endtoend pins report-selftest demo size clean
 
 build-all:
 	$(PIO) run
 
 # The full test gate: Unity host suites, the firmware->adr2csv round-trip, the
-# uniform-resample / measured-rate test, the pin-vs-CSV cross-check, and the
-# bench report self-test.
-test: test-unit roundtrip resample pins report-selftest
+# uniform-resample / measured-rate test, the per-role end-to-end "what is
+# sampled is what comes out" test, the pin-vs-CSV cross-check, and the bench
+# report self-test.
+test: test-unit roundtrip resample endtoend pins report-selftest
 
 test-unit:
 	$(PIO) test -e native
@@ -36,6 +37,14 @@ roundtrip:
 
 resample:
 	$(PY) tools/test_resample.py
+
+# Per-role end-to-end: feed known waveforms through the REAL sampling/ring/
+# trigger/log path, convert with adr2csv, and verify each channel comes out in
+# the right column/sign/units, the step lands at 2.000 s, calibration provenance
+# travels with the file, and the fault paths (overrun/power-cut/corrupt/card-full)
+# behave. Builds tools/make_waveform_capture.cpp per role internally.
+endtoend:
+	$(PY) tools/test_end_to_end.py
 
 pins:
 	$(PY) tools/test_pins.py

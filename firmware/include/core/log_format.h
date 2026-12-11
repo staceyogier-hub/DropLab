@@ -60,6 +60,13 @@ struct HeaderInfo {
   char node_id[kNameLen + 1] = {0};
   char calibration_id[kNameLen + 1] = {0};
   char channel_names[kMaxChannels][kNameLen + 1] = {{0}};
+  // Per-channel calibration provenance (Rule 8): the exact zero count and
+  // scale (kN/count) the node used at capture time, so a CSV carries the
+  // numbers it was produced with rather than an unverifiable "calibrated" flag.
+  // Populated from the SD calibration store for load channels; left zero for
+  // motion channels and for an uncalibrated capture. kN = (raw-zero)*scale.
+  std::int32_t cal_zero[kMaxChannels] = {0};   // raw ADC count at zero load
+  float cal_scale[kMaxChannels] = {0};         // kN per count; 0 => not calibrated
 };
 
 // In-memory view of the footer.

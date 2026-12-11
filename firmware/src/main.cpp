@@ -178,7 +178,6 @@ logfmt::HeaderInfo buildHeader() {
   h.role = ADIS_ROLE;
   h.row_rate_hz = config::kSampleRateHz;
   h.time_source = static_cast<std::uint8_t>(g_time.state());
-  h.calibration_in_use = g_cal.hasNodeId();
   h.start_utc_us = nowUtcUs();
   h.est_time_error_us =
       static_cast<std::int64_t>(std::llround(g_time.estErrorS() * 1.0e6));
@@ -188,6 +187,23 @@ logfmt::HeaderInfo buildHeader() {
     std::snprintf(h.calibration_id, sizeof h.calibration_id, "%s",
                   g_cal.nodeId());
   g_sampler.describeChannels(h);
+
+  // Calibration provenance (Rule 8 / item 4): a TENSION capture carries the
+  // exact per-channel zero + scale it used, and is marked calibrated only when
+  // EVERY active load channel actually has a non-zero scale — so an
+  // uncalibrated capture is flagged, never silently scaled by defaults that
+  // look real. Motion roles carry no per-channel load calibration, so the
+  // arrays stay zero and the flag stays false (honest: these columns are raw).
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  for (std::uint16_t c = 0;
+       c < config::kLoadChannels && c < logfmt::kMaxChannels; ++c) {
+    h.cal_zero[c] = g_cal.channel(static_cast<std::uint8_t>(c)).zero_count;
+    h.cal_scale[c] = g_cal.channel(static_cast<std::uint8_t>(c)).kN_per_count;
+  }
+  h.calibration_in_use = g_cal.calibrated(config::kLoadChannels);
+#else
+  h.calibration_in_use = false;
+#endif
   return h;
 }
 
@@ -207,7 +223,19 @@ void applyOutcome(const NodeOutcome& o) {
     std::snprintf(name, sizeof name, "ADRLOG%02lu.BIN",
                   static_cast<unsigned long>(o.file_index % 100u));
     if (g_sink.openPath(name)) {
-      g_writer.begin(buildHeader(), preallocBytes());
+      // If the header/pre-allocation cannot be written (card full or failing at
+      // arm), do NOT enter a capture believing a file is open: raise a fault so
+      // the node refuses to arm rather than log nothing (Rule 4).
+      if (!g_writer.begin(buildHeader(), preallocBytes())) {
+        g_sink.close();
+        g_ctrl.setCardReady(false);
+        g_ctrl.setFault(true);
+        Serial.println(F("FAULT: could not open/preallocate log file (card full?)"));
+      }
+    } else {
+      g_ctrl.setCardReady(false);
+      g_ctrl.setFault(true);
+      Serial.println(F("FAULT: could not create log file on SD"));
     }
     g_wlat_max_us = 0;  // fresh write-latency accounting for the new file
     g_wlat_bursts = 0;
@@ -228,6 +256,28 @@ void applyOutcome(const NodeOutcome& o) {
     g_ps.armed = o.persist_armed_value ? 1u : 0u;
     persist();
   }
+}
+
+// Card-full / SD write failure handling (Rule 4). drainToWriter() stops at a
+// failed record write but can only return a count, so the capture would
+// otherwise run on writing nothing. If the writer latched a write failure,
+// stop the capture cleanly: finish the file best-effort (the footer write may
+// itself fail, but the sink is still closed), raise a fault, and drive the
+// controller back to IDLE so the operator sees a stopped, closed capture rather
+// than a silently empty one. Returns true if it stopped a capture.
+bool stopOnWriteFailure() {
+  if (!g_writer.open() || !g_writer.writeFailed()) return false;
+  Serial.println(F("FAULT: SD write failed mid-capture (card full?) — stopping"));
+  g_writer.finish(nowUtcUs(), g_sampler.overruns());  // best-effort footer + close
+  g_sink.close();
+  g_ctrl.setFault(true);
+  g_ctrl.setCardReady(false);
+  // Walk the state machine out of the capture (LOGGING -> POST -> IDLE). The
+  // close_file side effects are no-ops now the writer is closed (guarded by
+  // g_writer.open()), but this returns the controller to a clean IDLE.
+  applyOutcome(g_ctrl.disarm());
+  applyOutcome(g_ctrl.postDrained());
+  return true;
 }
 
 // Trigger feed: called by the Sampler for each drained sample while ARMED.
@@ -690,6 +740,7 @@ void loop() {
       const std::uint32_t t0 = micros();
       g_sampler.drainToWriter(g_writer);  // stream live samples (Rule 3)
       if (g_writer.sampleCount() != before) recordWriteBurst(micros() - t0);
+      if (stopOnWriteFailure()) break;  // card full -> clean stop (Rule 4)
       applyOutcome(g_ctrl.onTime(g_time.toUtc(g_clock.ticks())));  // post window?
       break;
     }
@@ -698,6 +749,7 @@ void loop() {
       const std::uint32_t t0 = micros();
       g_sampler.drainToWriter(g_writer);   // drain the tail
       if (g_writer.sampleCount() != before) recordWriteBurst(micros() - t0);
+      if (stopOnWriteFailure()) break;  // card full -> clean stop (Rule 4)
       applyOutcome(g_ctrl.postDrained());  // footer + close -> IDLE
       break;
     }

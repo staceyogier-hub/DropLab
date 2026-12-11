@@ -25,6 +25,9 @@ inline void putF32(std::uint8_t* p, float v) {
   std::memcpy(&bits, &v, 4);
   putU32(p, bits);
 }
+inline void putI32(std::uint8_t* p, std::int32_t v) {
+  putU32(p, static_cast<std::uint32_t>(v));
+}
 inline std::uint16_t getU16(const std::uint8_t* p) {
   return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
 }
@@ -36,6 +39,15 @@ inline std::uint32_t getU32(const std::uint8_t* p) {
 inline std::uint64_t getU64(const std::uint8_t* p) {
   std::uint64_t v = 0;
   for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
+  return v;
+}
+inline std::int32_t getI32(const std::uint8_t* p) {
+  return static_cast<std::int32_t>(getU32(p));
+}
+inline float getF32(const std::uint8_t* p) {
+  const std::uint32_t bits = getU32(p);
+  float v;
+  std::memcpy(&v, &bits, 4);
   return v;
 }
 inline void putName(std::uint8_t* p, const char* s) {
@@ -91,7 +103,16 @@ std::size_t serialiseHeader(const HeaderInfo& h, std::uint8_t* out,
   for (std::size_t c = 0; c < kMaxChannels; ++c) {
     putName(out + 80 + c * kNameLen, h.channel_names[c]);
   }
-  // (80 + kMaxChannels*16) .. (kHeaderSize-4) reserved (zero)
+  // Per-channel calibration provenance (Rule 8). channel_names end at
+  // 80 + kMaxChannels*kNameLen = 272; cal_zero (12 x int32) spans 272..320 and
+  // cal_scale (12 x float32) spans 320..368. 368..(kHeaderSize-4) stay reserved.
+  constexpr std::size_t kCalZeroOff = 80 + kMaxChannels * kNameLen;      // 272
+  constexpr std::size_t kCalScaleOff = kCalZeroOff + kMaxChannels * 4;   // 320
+  for (std::size_t c = 0; c < kMaxChannels; ++c) {
+    putI32(out + kCalZeroOff + c * 4, h.cal_zero[c]);
+    putF32(out + kCalScaleOff + c * 4, h.cal_scale[c]);
+  }
+  // 368 .. (kHeaderSize-4) reserved (zero)
   putU32(out + (kHeaderSize - 4), crc32(out, kHeaderSize - 4));
   return kHeaderSize;
 }
@@ -189,6 +210,12 @@ bool parseHeader(const std::uint8_t* in, std::size_t in_len, HeaderInfo& out,
   for (std::size_t c = 0; c < kMaxChannels; ++c) {
     std::memcpy(out.channel_names[c], in + 80 + c * kNameLen, kNameLen);
     out.channel_names[c][kNameLen] = '\0';
+  }
+  constexpr std::size_t kCalZeroOff = 80 + kMaxChannels * kNameLen;      // 272
+  constexpr std::size_t kCalScaleOff = kCalZeroOff + kMaxChannels * 4;   // 320
+  for (std::size_t c = 0; c < kMaxChannels; ++c) {
+    out.cal_zero[c] = getI32(in + kCalZeroOff + c * 4);
+    out.cal_scale[c] = getF32(in + kCalScaleOff + c * 4);
   }
   crc_ok = (getU32(in + (kHeaderSize - 4)) == crc32(in, kHeaderSize - 4));
   return true;

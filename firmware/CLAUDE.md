@@ -120,7 +120,8 @@ added and pinned as each driver is implemented against its datasheet — Rule 11
 Via the Makefile:
 - `make build-all` — build all five firmware images (`pio run`).
 - `make test` — the full host gate: Unity suites (`pio test -e native`), the adr2csv round-trip,
-  the uniform-resample check, the **pin-vs-CSV cross-check** (`make pins` → `tools/test_pins.py`),
+  the uniform-resample check, the **per-role end-to-end "what is sampled is what comes out" test**
+  (`tools/test_end_to_end.py`), the **pin-vs-CSV cross-check** (`make pins` → `tools/test_pins.py`),
   and the bench-report self-test.
 - `make pins` — cross-check every `board_pins.h` constant against the `hardware/*.csv` connection
   lists for both boards (derivation in `tools/pins_from_csv.py`, firmware values via
@@ -140,10 +141,12 @@ one pre-existing `-Wformat-truncation` in `core/master_app.cpp:437`** (Sync Mast
 satellite/source count into a fixed field — benign because the inputs are bounded, but it keeps the
 gate from being clean and should be fixed). The sampling path and the timebase compile clean. The
 full test gate (`make test`) is
-**124/124 Unity host tests passing** across 20 suites (ring buffer, pre-trigger window, sample
+**129/129 Unity host tests passing** across 21 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
-trigger engine incl. debounce, binary log format + CRC-32, node
+trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-full latch**
+(`test_log_writer_cardfull`: a rejected SD write latches `writeFailed()`, the writer stays open for a
+clean stop, and the latch is sticky), node
 state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
 parser, LoRa packet codec + link + roll-call/loss/inhibit/gating/airtime, **Sync Master app**
 (`test_syncmaster`), **radio-during-logging** (`test_radio_logging`), **5-channel data-ready
@@ -157,7 +160,18 @@ round-trip integration test**
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
 gap reported) **plus the uniform-resample / measured-rate test** (`tools/test_resample.py`: a ±2 %
 off-nominal converter produces gap-free rows that `adr2csv --resample` maps to a uniform grid and
-reports the measured rate — 2040 Hz fast, 1960 Hz slow) **plus the bench-report self-test**
+reports the measured rate — 2040 Hz fast, 1960 Hz slow) **plus the per-role end-to-end
+"what is sampled is what comes out" test** (`tools/test_end_to_end.py`:
+`tools/make_waveform_capture.cpp`, built once per role, feeds known waveforms — ramp / 10 Hz sine /
+a step at t=2.000 s / descending-altitude ramp — through the REAL sampling → ring → pre-trigger →
+trigger → `LogWriter` path with fake sensors, then checks the converted CSV has the exact DropLab
+header, each channel in the right column/sign/units with imu/gyro correctly absent, blanks that are
+blank-not-zero, the step landing exactly at t=2.000000, one `node_id` per TENSION channel with a
+single shared `t_s`, a gap-free row count matching the real rate, calibration provenance travelling
+with the file, and the four fault paths behaving — overrun counted + written to the footer +
+non-zero adr2csv exit, a footer-less power-cut still readable, a single corrupted byte fatal by the
+record-area CRC, and a full card stopping the capture cleanly with the file closed) **plus the
+bench-report self-test**
 (`tools/adr_report.py --selftest`: a synthesised capture is reported correctly and `adr2csv` skips
 the type-4 write-latency records).
 
@@ -213,6 +227,33 @@ clock-source step pending the datasheet question. `tools/adr2csv.py` gained opt-
 uniform grid + a measured-rate report (default behaviour unchanged, so the bit-exact round-trip still
 holds). All of the above is **host-tested but not hardware-run**; see the UNVERIFIED list.
 
+**What the current session added (end-to-end sample→CSV verification + two honest fixes):** a per-role
+end-to-end proof that *what is sampled is what comes out*. `tools/make_waveform_capture.cpp` (built
+once per role) feeds known waveforms into fake sensors and runs them through the **real** acquisition
+path (`app/sampling.cpp` Sampler → `core/ring_buffer.h` → `core/pretrigger.h` →
+`core/node_state.h`/`core/triggers.h` → `core/log_writer.h`), then `tools/test_end_to_end.py`
+converts with `adr2csv.py` and verifies every CSV cell against the sensor ground truth (right column,
+sign, units; imu/gyro never leak into a column; blanks blank-not-zero), the step at exactly
+t=2.000000, one `node_id` per TENSION channel sharing a single `t_s`, a gap-free row count matching
+the real rate, and the four fault paths. Two gaps found and fixed under Rule 1:
+(1) **the node did not detect a full card / failed SD write** — `main.cpp` ignored the return of
+`LogWriter::begin()`, `drainToWriter()` and `flush()`, so a card that filled mid-capture would have
+left the node "logging" while writing nothing. `LogWriter` now has a sticky **`writeFailed()`** latch
+(set on any rejected record write, host-tested by `test_log_writer_cardfull`), and `main.cpp` acts on
+it: a failed `begin()` at arm raises a fault and refuses to log; a mid-capture write failure stops the
+capture cleanly (best-effort footer, file closed, fault raised, controller walked back to IDLE).
+(2) **calibration provenance was an unverifiable flag** — the header carried only a
+`calibration_in_use` bit (set merely from "a node id was loaded"). The log header (v1, additively, in
+previously-reserved bytes 272–367) now carries the exact **per-channel `cal_zero` + `cal_scale`** the
+node used; `calibration_in_use` is set only when every active load channel truly has a non-zero scale
+(so an uncalibrated capture is flagged, not silently scaled by defaults); and `adr2csv.py` prints the
+zero/scale/channel/calibration-id or a clear `UNCALIBRATED` line. The DropLab analyser HTML is not in
+this checkout, so item 5 validates the produced CSV against the **documented** schema (exact header
+line + loads-without-edits), which `test_end_to_end.py` checks. **Rule 1 holds:** a tree + dependency
+scan finds no Wi-Fi/Ethernet/BLE/TCP/UDP/HTTP/USB-network code or headers anywhere; the only external
+lib is `greiman/SdFat` (SD) and the only radio is the LoRa control `IRadio`. Everything here is
+**host-tested, not hardware-run**.
+
 Measured timebase worst-cases (simulated 30 ppm fast, 0.003 ppm/s drifting crystal): locked error
 **8.1 µs** (≪ 100 µs target); after PPS loss the reported error bound stays above the true error for
 the full 10 min (true 574 µs vs reported 3728 µs at 600 s, minimum margin 2 µs); a single 10 ms-off
@@ -265,9 +306,12 @@ firmware/
     drivers/         # Teensy HAL drivers: sd_log_sink.cpp (real, SdFat), battery_adc.cpp,
                      #   ads1220_load_adc.cpp (real, SPI), rfm95_radio.cpp (stub); other sensors TBD
   test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
-                     #   log_format/ node_state/ watchdog/ calibration/ console/ radio/ ads1220
+                     #   log_format/ log_writer_cardfull/ node_state/ watchdog/ calibration/
+                     #   console/ radio/ ads1220
   tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
-                     #   make_capture.cpp (generator), test_roundtrip.py, test_resample.py,
+                     #   make_capture.cpp (generator), make_waveform_capture.cpp (per-role
+                     #   end-to-end generator, drives the REAL sampling path), test_roundtrip.py,
+                     #   test_resample.py, test_end_to_end.py,
                      #   pins_from_csv.py + dump_pins.cpp + test_pins.py (pin/CSV cross-check)
   hardware/          # authoritative KiCad connection lists (ADR_carrier / SyncMaster .csv)
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md,
@@ -424,6 +468,27 @@ from the role flag.
   formula at the *configured* bandwidth (not weakened — strengthened). Range impact UNVERIFIED on bench.
 - **Self-imposed 1 % duty is exceeded by the 1 Hz beacon** (~1.158 % at BW500); ACMA 915-928
   digital-modulation imposes no duty limit, so this is advisory (see the LoRa parameters UNVERIFIED item).
+
+### End-to-end sample→CSV verification findings (carry forward)
+- **Card-full / SD-write failure was undetected (now fixed).** `src/main.cpp` ignored the return of
+  `LogWriter::begin()`, `Sampler::drainToWriter()` and `LogWriter::flush()`, so a card that filled
+  mid-capture left the node in LOGGING writing nothing (a Rule 4 violation). Fixed with a sticky
+  `LogWriter::writeFailed()` latch (host-tested, `test_log_writer_cardfull`) that `main.cpp` acts on:
+  a failed arm-time `begin()` raises a fault and refuses to log; a mid-capture failure stops the
+  capture cleanly (best-effort footer, sink closed, controller walked to IDLE, serial fault). The
+  **≤ 1 s loss on power-cut is the 1 Hz flush** (`main.cpp` loop, `g_writer.flush()` every 1000 ms);
+  the host test proves the file is still readable with no footer, but does not itself re-measure the
+  1 s bound (no wall clock on the host).
+- **Log header v1 extended additively for calibration provenance.** Per-channel `cal_zero` (i32×12 at
+  offset 272) and `cal_scale` (f32×12 at 320) now live in previously-reserved header space;
+  `format_version` stays **1** because the record layout is unchanged and old files read back as
+  zeros. A real pre-existing capture written by the old firmware would show `calibration_in_use` with
+  no per-channel numbers — harmless here as there are no hardware-written files yet, but note it if the
+  reference analyser is restored (open question #11).
+- **`adr2csv.py` now prints calibration provenance** (zero/scale/channel/id, or `UNCALIBRATED`). This
+  is report-only; the CSV columns and the bit-exact round-trip are unchanged.
+- **Not hardware-run.** The whole end-to-end path is exercised on the host with fake waveform sensors;
+  real sensor drivers, the SD card and the actual converter rate remain UNVERIFIED on hardware.
 
 ## Open questions (resolve before writing drivers / freezing the log format)
 1. **Reference files** — the connection lists are **restored** (`hardware/*.csv`, board_pins reconciled

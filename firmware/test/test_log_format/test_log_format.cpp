@@ -101,6 +101,37 @@ void test_header_roundtrip_and_crc() {
   TEST_ASSERT_FALSE(crc_ok);
 }
 
+// Per-channel calibration provenance (Rule 8 / item 4): the zero + scale the
+// node used round-trip through the header at the documented offsets (272, 320).
+void test_header_calibration_provenance_roundtrip() {
+  HeaderInfo h;
+  h.role = 4;
+  h.channel_count = 5;
+  h.calibration_in_use = true;
+  for (int c = 0; c < 5; ++c) {
+    h.cal_zero[c] = 100 + 10 * c;
+    h.cal_scale[c] = 0.0004f + 0.00001f * static_cast<float>(c);
+  }
+
+  std::uint8_t buf[kHeaderSize];
+  TEST_ASSERT_EQUAL_UINT32(kHeaderSize, serialiseHeader(h, buf, sizeof(buf)));
+
+  // Fields land where docs/log-format.md says: cal_zero at 272, cal_scale at 320.
+  TEST_ASSERT_EQUAL_INT32(100, static_cast<std::int32_t>(rdU32(buf + 272)));
+  TEST_ASSERT_EQUAL_INT32(130, static_cast<std::int32_t>(rdU32(buf + 272 + 3 * 4)));
+  TEST_ASSERT_EQUAL_FLOAT(0.0004f, rdF32(buf + 320));
+  TEST_ASSERT_EQUAL_FLOAT(0.00043f, rdF32(buf + 320 + 3 * 4));
+
+  HeaderInfo g;
+  bool crc_ok = false;
+  TEST_ASSERT_TRUE(parseHeader(buf, sizeof(buf), g, crc_ok));
+  TEST_ASSERT_TRUE(crc_ok);
+  for (int c = 0; c < 5; ++c) {
+    TEST_ASSERT_EQUAL_INT32(100 + 10 * c, g.cal_zero[c]);
+    TEST_ASSERT_EQUAL_FLOAT(0.0004f + 0.00001f * static_cast<float>(c), g.cal_scale[c]);
+  }
+}
+
 // Build a small capture with the firmware LogWriter and return the byte stream.
 static std::vector<std::uint8_t> buildCapture(std::uint16_t channels,
                                               std::uint64_t overruns) {
@@ -311,6 +342,7 @@ int main(int, char**) {
   RUN_TEST(test_crc32_check_vector);
   RUN_TEST(test_crc32_incremental_equals_oneshot);
   RUN_TEST(test_header_roundtrip_and_crc);
+  RUN_TEST(test_header_calibration_provenance_roundtrip);
   RUN_TEST(test_writer_file_roundtrip_bit_exact);
   RUN_TEST(test_write_latency_record_roundtrip);
   RUN_TEST(test_write_latency_not_counted_but_crc_covered);

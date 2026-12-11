@@ -16,6 +16,7 @@ bool LogWriter::begin(const logfmt::HeaderInfo& h,
   rec_crc_ = logfmt::crc32_init();
   sample_count_ = 0;
   trigger_count_ = 0;
+  write_failed_ = false;
   open_ = true;
   return sink_.flush();
 }
@@ -28,7 +29,10 @@ bool LogWriter::writeSample(std::int64_t t_us, const float* channels,
   const std::size_t n =
       logfmt::serialiseSample(t_us, channels, channel_count, seq, flags, buf,
                               sizeof(buf));
-  if (n == 0 || !sink_.write(buf, n)) return false;
+  if (n == 0 || !sink_.write(buf, n)) {
+    write_failed_ = true;
+    return false;
+  }
   rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
   ++sample_count_;
   return true;
@@ -40,7 +44,10 @@ bool LogWriter::writeTrigger(std::int64_t t_us, std::uint8_t source,
   std::uint8_t buf[logfmt::kTriggerRecordSize];
   const std::size_t n =
       logfmt::serialiseTrigger(t_us, source, seq, value, buf, sizeof(buf));
-  if (n == 0 || !sink_.write(buf, n)) return false;
+  if (n == 0 || !sink_.write(buf, n)) {
+    write_failed_ = true;
+    return false;
+  }
   rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
   ++trigger_count_;
   return true;
@@ -52,7 +59,10 @@ bool LogWriter::writeTimeState(std::int64_t t_us, std::uint8_t state,
   std::uint8_t buf[logfmt::kTimeStateRecordSize];
   const std::size_t n = logfmt::serialiseTimeState(t_us, state, source,
                                                     est_err_us, buf, sizeof(buf));
-  if (n == 0 || !sink_.write(buf, n)) return false;
+  if (n == 0 || !sink_.write(buf, n)) {
+    write_failed_ = true;
+    return false;
+  }
   rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
   return true;
 }
@@ -64,7 +74,10 @@ bool LogWriter::writeWriteLatency(std::int64_t t_us, std::uint32_t max_write_us,
   const std::size_t n = logfmt::serialiseWriteLatency(t_us, max_write_us,
                                                        burst_count, buf,
                                                        sizeof(buf));
-  if (n == 0 || !sink_.write(buf, n)) return false;
+  if (n == 0 || !sink_.write(buf, n)) {
+    write_failed_ = true;
+    return false;
+  }
   rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
   return true;
 }

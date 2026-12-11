@@ -111,6 +111,12 @@ def parse_header(buf):
         off = 80 + c * NAME_LEN
         names.append(_name(buf[off:off + NAME_LEN]))
     h["channel_names"] = names
+    # Per-channel calibration provenance (Rule 8): zero counts at offset 272
+    # (12 x int32) and scales kN/count at offset 320 (12 x float32). See
+    # docs/log-format.md. These travel with the capture so a CSV carries the
+    # exact numbers it was produced with, not an unverifiable flag.
+    h["cal_zero"] = list(struct.unpack_from("<%di" % MAX_CHANNELS, buf, 272))
+    h["cal_scale"] = list(struct.unpack_from("<%df" % MAX_CHANNELS, buf, 320))
 
     if h["format_version"] != 1:
         raise FormatError("unsupported format_version %d" % h["format_version"])
@@ -356,6 +362,22 @@ def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
         (len(samples), len(triggers), len(timestates), len(latencies),
          header["role"], header["row_rate_hz"], header["channel_count"], state,
          header["est_time_error_us"], header["node_id"]))
+    # Calibration provenance (Rule 8 / item 4): print the exact zero + scale the
+    # capture was produced with, or flag it UNCALIBRATED so the values are never
+    # mistaken for calibrated kN.
+    names = header["channel_names"]
+    if header["calibration_in_use"]:
+        sys.stderr.write("  calibration: IN USE (id=%s)\n" %
+                         (header["calibration_id"] or "?"))
+        for c in range(header["channel_count"]):
+            z = header["cal_zero"][c]
+            s = header["cal_scale"][c]
+            if z != 0 or s != 0.0:
+                sys.stderr.write("    %s (ch%d): zero=%d scale=%s kN/count\n" %
+                                 (names[c] or ("ch%d" % c), c, z, repr(s)))
+    else:
+        sys.stderr.write("  calibration: UNCALIBRATED — channel values are raw / "
+                         "scaled by defaults; do NOT treat as calibrated kN\n")
     if mrate is not None:
         sys.stderr.write("  measured row rate: %.3f Hz (header nominal %d Hz)\n" %
                          (mrate, header["row_rate_hz"]))

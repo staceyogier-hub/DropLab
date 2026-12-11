@@ -74,7 +74,9 @@ makes pre-allocation tidy. `kHeaderSize = 512`.
 | 48  | 16 | char[16] | node_id | from the SD calibration file (Rule 8); not NUL-padded if 16 long |
 | 64  | 16 | char[16] | calibration_id | calibration set in use, or empty |
 | 80  | 192| char[16]×12 | channel_names | one 16-byte name per channel, up to `kMaxChannels = 12` |
-| 272 | 236| —   | reserved | zero |
+| 272 | 48 | i32×12 | cal_zero | per-channel zero count (raw ADC count at zero load); 0 for uncalibrated / non-load channels |
+| 320 | 48 | f32×12 | cal_scale | per-channel scale `kN_per_count`; `kN = (raw-zero)*scale`; 0 ⇒ channel not calibrated |
+| 368 | 140| —   | reserved | zero |
 | 508 | 4  | u32 | header_crc32 | CRC-32 over header bytes `[0, 508)` |
 
 `time_source` and `est_time_error_us` record which clock disciplined the timebase
@@ -91,6 +93,22 @@ the names are the raw logged quantities (`ax_g`, `ay_g`, `az_g`, `imu_ax_g`,
 `imu_ay_g`, `imu_az_g`, `gx_dps`, `gy_dps`, `gz_dps`, `alt_m`); the converter maps
 the ones the DropLab schema names (`ax_g`, `ay_g`, `az_g`, `alt_m`) into columns
 and leaves the derived columns (`roll/pitch/yaw`, `vz`) blank for host fusion.
+
+### Calibration provenance (Rule 8)
+
+So that a produced CSV carries the numbers it was made with — not an
+unverifiable "calibrated" flag — the header records the **exact per-channel
+calibration the node used at capture time**: `cal_zero[i]` (raw ADC count at
+zero load) and `cal_scale[i]` (`kN_per_count`), with
+`kN = (raw - cal_zero) * cal_scale`. For a **TENSION** node these come from the
+SD calibration file (Rule 8), channel-for-channel, alongside `calibration_id`
+(the calibration set's node id). The `calibration-in-use` flag (byte 21 bit 0)
+is set **only when every active load channel actually has a non-zero scale**, so
+a capture taken with no (or an incomplete) calibration file is marked
+**uncalibrated** rather than silently scaled by defaults that look real. Motion
+roles carry no per-channel load calibration, so their `cal_zero`/`cal_scale`
+stay zero and the flag stays clear. `tools/adr2csv.py` prints the zero, scale,
+channel and calibration id, or a clear `UNCALIBRATED` line.
 
 ---
 

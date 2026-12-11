@@ -50,6 +50,14 @@ class LogWriter {
   std::uint64_t triggerCount() const { return trigger_count_; }
   bool open() const { return open_; }
 
+  // Sticky record-write failure latch (Rule 4 / card-full safety). Set the
+  // first time a record write to the sink fails (e.g. the SD card is full) and
+  // never cleared while the file is open. drainToWriter() stops at a failed
+  // write but can only report a count, so the firmware checks this to tell a
+  // genuine mid-capture write failure from an empty ring, stop the capture
+  // cleanly and raise a fault instead of silently logging nothing (Rule 4).
+  bool writeFailed() const { return write_failed_; }
+
  private:
   hal::ILogSink& sink_;
   std::uint16_t channel_count_ = 0;
@@ -57,6 +65,7 @@ class LogWriter {
   std::uint64_t sample_count_ = 0;
   std::uint64_t trigger_count_ = 0;
   bool open_ = false;
+  bool write_failed_ = false;
 };
 
 }  // namespace adis
