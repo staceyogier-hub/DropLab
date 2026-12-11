@@ -10,12 +10,16 @@
 //   * `cal zero <ch>` captures the current raw count as that channel's zero;
 //   * `cal set <ch> <kN_per_count>` sets the scale from a known-load check.
 //
-// Text format (one node's file), lines are order-independent, '#' is a comment:
+// The authoritative format spec is docs/calibration-file.md. In brief: the file
+// is CALIB.TXT in the SD root; lines are order-independent; '#' is a comment;
+// `node_id` is the BOX roll-call id (e.g. TENSION), NOT a sling-leg id — the
+// per-channel SLING-* CSV ids are fixed in firmware (app/sampling.cpp) and the
+// zero/scale lines address channels by 0-based index (0..kChannels-1):
 //     # ADIS calibration
-//     node_id SLING-L1
-//     zero  0 128
+//     node_id TENSION
+//     zero  0 1180
 //     scale 0 0.00045210
-//     zero  1 95
+//     zero  1 1205
 //     scale 1 0.00044980
 
 #pragma once

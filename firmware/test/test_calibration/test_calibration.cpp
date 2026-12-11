@@ -86,11 +86,73 @@ void test_text_roundtrip() {
   TEST_ASSERT_FLOAT_WITHIN(1e-9, 0.00045990f, b.channel(1).kN_per_count);
 }
 
+// The exact TENSION example from docs/calibration-file.md must parse to the
+// documented values, fed through the same \r\n line split main.cpp's
+// loadCalibrationFromSd() uses. This locks the documented grammar to the parser
+// so the spec cannot silently drift from the code.
+void test_documented_tension_example_parses() {
+  // Verbatim from docs/calibration-file.md §7 (TENSION), incl. inline comments.
+  char file[] =
+      "# ADIS calibration - tension box, 5 sling legs\n"
+      "node_id TENSION\n"
+      "zero  0 1180      # SLING-L1\n"
+      "scale 0 0.00045210\n"
+      "zero  1 1205      # SLING-L2\n"
+      "scale 1 0.00044980\n"
+      "zero  2 1194      # SLING-L3\n"
+      "scale 2 0.00045330\n"
+      "zero  3 1211      # SLING-L4\n"
+      "scale 3 0.00044870\n"
+      "zero  4 1176      # SLING-APEX\n"
+      "scale 4 0.00046010\n";
+
+  CalibrationStore cal;
+  cal.reset();
+  for (char* line = std::strtok(file, "\r\n"); line;
+       line = std::strtok(nullptr, "\r\n")) {
+    cal.applyLine(line);
+  }
+
+  TEST_ASSERT_EQUAL_STRING("TENSION", cal.nodeId());  // box roll-call id, not a leg
+  TEST_ASSERT_EQUAL_INT32(1180, cal.channel(0).zero_count);
+  TEST_ASSERT_FLOAT_WITHIN(1e-9, 0.00045210f, cal.channel(0).kN_per_count);
+  TEST_ASSERT_EQUAL_INT32(1176, cal.channel(4).zero_count);
+  TEST_ASSERT_FLOAT_WITHIN(1e-9, 0.00046010f, cal.channel(4).kN_per_count);
+  // All five active channels have a non-zero scale -> the capture is calibrated.
+  TEST_ASSERT_TRUE(cal.calibrated(5));
+  // A trailing '#' comment on a value line does not corrupt the value.
+  TEST_ASSERT_EQUAL_INT32(1205, cal.channel(1).zero_count);
+}
+
+// A STRUCT file carries only its identity; with no load channels it is not
+// "calibrated" (active == 0), which is correct and must not read as calibrated.
+void test_documented_struct_example_identity_only() {
+  CalibrationStore cal;
+  cal.reset();
+  TEST_ASSERT_TRUE(cal.applyLine("# ADIS calibration"));
+  TEST_ASSERT_TRUE(cal.applyLine("node_id PLT-FL"));
+  TEST_ASSERT_EQUAL_STRING("PLT-FL", cal.nodeId());
+  TEST_ASSERT_FALSE(cal.calibrated(0));  // no active channels -> not calibrated
+}
+
+// Documented in §4: a node_id longer than 16 chars is TRUNCATED to 16, and the
+// line is still accepted (not rejected).
+void test_node_id_truncated_to_sixteen_chars() {
+  CalibrationStore cal;
+  cal.reset();
+  TEST_ASSERT_TRUE(cal.applyLine("node_id ABCDEFGHIJKLMNOPQRST"));  // 20 chars
+  TEST_ASSERT_EQUAL_STRING("ABCDEFGHIJKLMNOP", cal.nodeId());       // first 16
+  TEST_ASSERT_EQUAL_UINT(16u, std::strlen(cal.nodeId()));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_scaling_zero_full_and_negative_full_scale);
   RUN_TEST(test_uncalibrated_channel_blocks_calibrated_flag);
   RUN_TEST(test_apply_lines_and_reject_garbage);
   RUN_TEST(test_text_roundtrip);
+  RUN_TEST(test_documented_tension_example_parses);
+  RUN_TEST(test_documented_struct_example_identity_only);
+  RUN_TEST(test_node_id_truncated_to_sixteen_chars);
   return UNITY_END();
 }

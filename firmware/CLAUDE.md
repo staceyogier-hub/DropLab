@@ -327,6 +327,8 @@ firmware/
                      #   pins_from_csv.py + dump_pins.cpp + test_pins.py (pin/CSV cross-check)
   hardware/          # authoritative KiCad connection lists (ADR_carrier / SyncMaster .csv)
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md,
+                     #   calibration-file.md (SD CALIB.TXT format: node_id + per-channel zero/scale,
+                     #   counts->kN, per-role examples; authoritative spec for core/calibration.h),
                      #   radio-protocol.md (LoRa control protocol: wire layout, CRC, sequence rules,
                      #   transmit inhibit, spectrum/EIRP/PSD, beacon latency, roll-call),
                      #   verification-report.md (what V1..V8 checked + results, defects+fixes, the
@@ -566,12 +568,19 @@ from the role flag.
 8. **Pre/post-trigger windows — RESOLVED.** Set to the reference values 2026-12-11: `PRETRIGGER_S`
    3.0 s, `POSTTRIGGER_S` 12.0 s. The ISR→main ring is sized separately for write-latency only
    (`kRingSeconds`, 0.25 s). (RAM2-free impact on the 2000 Hz roles is documented in the size table.)
-9. **node_id naming — DONE; SD calibration file format still open.** The 12-entry roll-call uses the
+9. **node_id naming — DONE; SD calibration file format — DONE.** The 12-entry roll-call uses the
    reference scheme (`config::kExpectedNodeIds` = `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`,
    `CANOPY`, `EXTRACT`, `TENSION`); a `static_assert` ties the count to the array. The `TENSION` box
    answers the roll-call with that one radio id but logs its sling legs as separate CSV node_ids
-   (`SLING-L1..L4`, `SLING-APEX`) — channel row ids, not roll-call ids. Still open: the exact SD
-   calibration-file format.
+   (`SLING-L1..L4`, `SLING-APEX`) — channel row ids, not roll-call ids. The SD calibration file is now
+   specified authoritatively in **`docs/calibration-file.md`** (matching the implemented
+   `core/calibration.h` parser): one `CALIB.TXT` per card in the SD root; order-independent lines
+   `node_id <box-roll-call-id>`, `zero <ch> <int32>`, `scale <ch> <kN_per_count>`, `#` comments;
+   `kN = (raw − zero) × scale`; `node_id` is the box roll-call id (not a sling leg); channels are
+   addressed by 0-based index (0..4); malformed recognised lines are rejected and skipped. The file
+   carries **only** per-unit values (identity + load zero/scale); trigger thresholds/windows are
+   **per-role build-time** in `config.h`, **not** SD-settable (an earlier "SD-overridable thresholds"
+   note was inaccurate and is corrected in `config.h`, `verification-report.md` and `PROVENANCE.md`).
 10. **Log file naming / rotation** and tail recovery after power loss on impact.
 11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
     sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;

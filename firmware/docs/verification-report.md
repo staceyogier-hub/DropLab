@@ -173,7 +173,9 @@ trade-offs —
    fires on the **first** over-threshold sample — there is no single-sample spike
    deglitch, matching the reference (a false capture is cheap; a missed transient
    is not). Validate noise immunity on real sensor data (added to the UNVERIFIED
-   list). Thresholds remain SD-overridable per unit (Rule 8).
+   list). The thresholds are **per-role build-time** constants in `config.h`; they
+   are **not** in the per-unit SD file (`CALIB.TXT` holds node_id + load zero/scale
+   only — see `docs/calibration-file.md`).
 3. LoRa TX power 14 → **20 dBm** (reference value, for link margin). EIRP 21.5 dBm
    (141 mW) ≪ 1 W (8.5 dB under); PSD 0.847 mW/3 kHz ≪ 25 mW/3 kHz (~29× under) —
    still well inside the ACMA 915-928 digital-modulation rows. **Requires** the

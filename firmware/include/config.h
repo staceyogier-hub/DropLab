@@ -174,11 +174,13 @@ constexpr std::uint64_t kHoldoverMaxTicks = 1'800'000'000; // 30 min then drop t
 constexpr double kHoldoverRateUncPpm = 0.2;      // +/-0.2 ppm residual rate error
 constexpr double kHoldoverDriftPpmPerS = 0.01;   // <=0.01 ppm/s frequency drift bound
 
-// --- Trigger / pre-trigger (Rule 7). Defaults; per-unit values may override. -
+// --- Trigger / pre-trigger (Rule 7). Per-ROLE, build-time. These are NOT in the
+// per-unit SD calibration file (CALIB.TXT holds node_id + load zero/scale only);
+// see docs/calibration-file.md. ------------------------------------------------
 constexpr float kPretriggerSeconds = 3.0f;   // PRETRIGGER_S history window (reference 3.0 s)
 constexpr float kRingSeconds = 0.25f;        // ISR->main queue depth (drain slack)
-constexpr float kTrigGThresholdDefault = 2.5f;   // resultant g (reference default; SD may override)
-constexpr float kTrigKnThresholdDefault = 5.0f;  // kN (reference default; SD may override)
+constexpr float kTrigGThresholdDefault = 2.5f;   // resultant g (reference default; per-role, not SD)
+constexpr float kTrigKnThresholdDefault = 5.0f;  // kN (reference default; per-role, not SD)
 // Time-based debounce (reference SyncMaster/ADR scheme): a threshold crossing
 // fires IMMEDIATELY; a further crossing within this window is suppressed. The
 // trigger engine is single-shot per arm (one trigger per capture, like the
