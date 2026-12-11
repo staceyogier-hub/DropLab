@@ -136,12 +136,14 @@ third-party warnings never mask ours.
 ### Build results (this session)
 All five production images **plus the two fake-sensor bench images** (`adr_struct_fake`,
 `adr_tension_fake`) build successfully at `-Wall -Wextra`
-(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). Project code is warning-free **except
-one pre-existing `-Wformat-truncation` in `core/master_app.cpp:437`** (Sync Master OLED line, a `%d`
-satellite/source count into a fixed field — benign because the inputs are bounded, but it keeps the
-gate from being clean and should be fixed). The sampling path and the timebase compile clean. The
+(`pio run` + `pio run -e adr_struct_fake -e adr_tension_fake`). Project code is now **warning-free
+across all seven images** — the former `-Wformat-truncation` in `core/master_app.cpp:437` (Sync
+Master OLED `%d`) is fixed by clamping the satellite/source counters to bounded ranges before
+`snprintf` (host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp).
+A fresh-clone build of commit `507fd57` reports **0 warnings** (`grep -c warning:` over the full
+build log). The sampling path and the timebase compile clean. The
 full test gate (`make test`) is
-**129/129 Unity host tests passing** across 21 suites (ring buffer, pre-trigger window, sample
+**130/130 Unity host tests passing** across 21 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
 trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-full latch**
@@ -260,24 +262,27 @@ the full 10 min (true 574 µs vs reported 3728 µs at 600 s, minimum margin 2 µ
 pulse is rejected with the fit unchanged; and across UNLOCKED→BEACON→GNSS→HOLDOVER→re-lock the worst
 backward step is **0 µs** (time never goes backwards).
 
-Flash is negligible (~50 KB of 8 MB). Teensy 4.1 RAM is two 512 KiB banks: RAM1 (DTCM, stack + fast
-vars) and RAM2 (OCRAM, where the acquisition buffers are placed via `DMAMEM`). Two buffers live in
-RAM2 per sampling role: the small ISR→main **ring** (drain-slack only) and the rolling
-**pre-trigger history** window (`PRETRIGGER_S`).
+Flash used is ~145–148 KB of the 8 MB part (code+data+headers; ~2 %). Teensy 4.1 RAM is two 512 KiB
+banks: RAM1 (DTCM, stack + fast vars) and RAM2 (OCRAM, where the acquisition buffers are placed via
+`DMAMEM`). Two buffers live in RAM2 per sampling role: the small ISR→main **ring** (drain-slack only)
+and the rolling **pre-trigger history** window (`PRETRIGGER_S`). The figures below are from the
+fresh-clone `teensy_size` output at commit `507fd57` (see `docs/verification-report.md §3`); the
+**RAM1 free** column is `teensy_size`'s "free for local variables", which counts FASTRUN code copied
+into DTCM, so it is lower than earlier hand-figures.
 
-| Env | RAM2 used | RAM2 free | ring + pre-trigger (RAM2) | RAM1 free (stack) |
-|-----|-----------|-----------|---------------------------|-------------------|
-| adr_struct (500 Hz) | 75,520 | 448,768 (85.6%) | ring 126×56 + hist 1000×56 = 63,056 B | 449,632 (85.8%) |
-| adr_canopy (2000 Hz) | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 449,632 (85.8%) |
-| adr_extract (2000 Hz) | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 449,632 (85.8%) |
-| adr_tension (2000 Hz) | 156,512 | 367,776 (70.1%) | ring 501×32 + hist 4000×32 = 144,032 B | 449,632 (85.8%) |
-| syncmaster | 12,416 | 511,872 (97.6%) | none | 483,680 (92.2%) |
+| Env | FLASH used | RAM2 used | RAM2 free | ring + pre-trigger (RAM2) | RAM1 free (stack) |
+|-----|-----------|-----------|-----------|---------------------------|-------------------|
+| adr_struct (500 Hz) | 148,476 | 75,520 | 448,768 (85.6%) | ring 126×56 + hist 1000×56 = 63,056 B | 350,240 (66.8%) |
+| adr_canopy (2000 Hz) | 148,476 | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 350,240 (66.8%) |
+| adr_extract (2000 Hz) | 148,476 | 264,544 | 259,744 (**49.5%**) | ring 501×56 + hist 4000×56 = 252,056 B | 350,240 (66.8%) |
+| adr_tension (2000 Hz) | 151,548 | 156,512 | 367,776 (70.1%) | ring 501×32 + hist 4000×32 = 144,032 B | 350,176 (66.8%) |
+| syncmaster | 91,132 | 12,416 | 511,872 (97.6%) | none | 408,928 (78.0%) |
 
 **Pre-trigger sizing, 2000 Hz roles:** the history window is `rate × PRETRIGGER_S` = `2000 × 2.0` =
 4000 samples; the ring is `rate × 0.25 s` (≥64) for SD write-latency bursts only. The worst case
-(canopy/extract, 56-byte MotionSample) leaves **49.5 % of RAM2 free** (259,744 B) and ~86 % of RAM1
-free — comfortably above the 30 % target. The tension role leaves 70 %. `PRETRIGGER_S` and the ring
-seconds are tunables in `config.h`.
+(canopy/extract, 56-byte MotionSample) leaves **49.5 % of RAM2 free** (259,744 B) and ~67 % of RAM1
+free — comfortably above the 30 % target. The tension role leaves 70 % of RAM2. `PRETRIGGER_S` and
+the ring seconds are tunables in `config.h`.
 
 ## Folder layout
 ```
@@ -316,7 +321,11 @@ firmware/
   hardware/          # authoritative KiCad connection lists (ADR_carrier / SyncMaster .csv)
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md,
                      #   radio-protocol.md (LoRa control protocol: wire layout, CRC, sequence rules,
-                     #   transmit inhibit, spectrum/EIRP/PSD, beacon latency, roll-call)
+                     #   transmit inhibit, spectrum/EIRP/PSD, beacon latency, roll-call),
+                     #   verification-report.md (what V1..Vn checked + results, defects+fixes, the
+                     #   complete UNVERIFIED list with the bench check that closes each, binary hashes),
+                     #   hardware-day.md (first power-up bench procedure, safest step first, per-role
+                     #   3.3 V current budget)
 ```
 `core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
 `app/` and `drivers/` are Teensy-only. The sample type and ring capacity are chosen at compile time
@@ -367,6 +376,18 @@ from the role flag.
   written — awaiting datasheets, one at a time.
 
 ## UNVERIFIED items (carry forward until confirmed)
+> **Status (read this first).** The firmware has been **verified against the design on a computer; it
+> has NOT run on the hardware.** Do not describe it as qualified, cleared or ready for flight.
+> `docs/verification-report.md` holds the consolidated, numbered UNVERIFIED list *with the exact bench
+> check that closes each item*, plus what every verification round checked and the firmware binary
+> hashes; `docs/hardware-day.md` is the first-power-up procedure that works through them. The list
+> below is the detailed working copy.
+>
+> **Pin-map source of truth:** `hardware/ADR_carrier_connections.csv` and
+> `hardware/SyncMaster_connections.csv` (restored KiCad connection lists). `include/board_pins.h` is
+> reconciled to them pin-by-pin and `tools/test_pins.py` (in `make test`) fails on any drift — but the
+> match is on paper only; no net has been continuity-checked on a physical board yet.
+
 - **LoRa control packet** (`core/control_packet.h`) is a **reconstruction** (magic `0xAD`, command,
   u16 sequence, u64 epoch, CRC-16/CCITT-FALSE = 14 bytes). The authoritative layout is fixed in the
   lost `SyncMaster.ino` (Rule 10); this must be reconciled byte-for-byte, both ends together, once it
@@ -445,9 +466,12 @@ from the role flag.
   `DrdyScheduler` on `kLoadAdcDrdy0` (`src/main.cpp`) but instantiates no ADS1220 and sets
   `setSensorsHealthy(false)`, so it refuses to arm; that DRDY sample-clock path stays inert until the
   motion-sensor drivers are written.
-- **Pre-existing build warning.** `core/master_app.cpp:437` emits `-Wformat-truncation` on this
-  toolchain (Sync Master OLED `%d`); benign (bounded inputs) but the gate is not clean until it is
-  fixed.
+- **Build warning — FIXED (commit `507fd57`).** `core/master_app.cpp:437` used to emit
+  `-Wformat-truncation` (Sync Master OLED `%d` satellite/source count into a 21-col line).
+  `renderDisplay()` now clamps both counters (satellites 0..99, source 0..9) before `snprintf` — a
+  no-op for every real value, and it lets the compiler prove no truncation. Host-tested by
+  `test_syncmaster::test_display_satellite_count_is_bounded` (fails without the clamp). All seven
+  images now build at `-Wall -Wextra` with **zero warnings**.
 
 ### Radio-protocol verification findings (carry forward)
 - **Node transmit inhibit added (was a gap).** Before this pass only the Sync Master had a transmit
