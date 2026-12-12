@@ -152,10 +152,10 @@ native host build. (An earlier `int` clamp (commit `507fd57`) only silenced it w
 the `-O2` Teensy images; `pio test -e native` at `-O0` still flagged all three `snprintf`s.)
 Host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp. Verified
 this session: `pio run` + the two fake images report **0 warnings** (`grep -c warning:` over each
-build log) and `pio test -e native` is **0 warnings, 146/146 host tests passing**. The sampling path
+build log) and `pio test -e native` is **0 warnings, 149/149 host tests passing**. The sampling path
 and the timebase compile clean. The
 full test gate (`make test`) is
-**146/146 Unity host tests passing** across 23 suites (ring buffer, pre-trigger window, sample
+**149/149 Unity host tests passing** across 23 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
 trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-full latch**
@@ -167,7 +167,9 @@ parser, LoRa packet codec + link + roll-call/loss/inhibit/gating/airtime, **Sync
 cross-check** (`test_channel_sync`), ADS1220 command/register/decode helpers, **typed-hex golden
 vectors** (`test_golden_vectors`: arm/trigger/sync + reply, byte-for-byte), **radio safety
 behaviours** (`test_radio_safety`: single-bit-flip rejection, valid-CRC-wrong-magic, replayed-arm,
-disarm-while-logging, hears-nothing-keeps-logging, node-transmit-inhibit), **spectrum/EIRP/PSD +
+disarm-while-logging, hears-nothing-keeps-logging, node-transmit-inhibit, and roll-call identity
+honesty — a node answers only with a recognised roster id, stays silent when un-provisioned/unrostered
+rather than masquerade or collide in slot 0), **spectrum/EIRP/PSD +
 beacon-latency guard** (`test_spectrum`), **log file naming + finish()-truncates-tail**
 (`test_log_naming`: `<id>_<index>.BIN`, sanitised/capped id, next-free-index probe, truncate-on-finish
 after the footer), **timebase RTC-anchor honesty** (`test_time_anchor`: a failed/absent RTC leaves the
@@ -460,8 +462,11 @@ from the role flag.
   zeros.
 - **SD write-latency record** (type 4) and its `main.cpp` instrumentation are host-tested for
   format/CRC, but the latency *values* are only meaningful on real hardware (bench procedure).
-- `kNodeIndex` in `main.cpp` is a `0` placeholder: the real per-unit id/index mapping comes from the
-  SD calibration file (Rule 8, open question #9).
+- **`kNodeIndex` placeholder — REMOVED.** A node's roll-call identity is now solely its SD
+  calibration `node_id` (Rule 8); the old `kNodeIndex=0` fallback (which made a node with no id reply
+  as `PLT-FL`) and `nodeRollCallId()` are gone. The reply decision is `rollCallReplyPlan()`
+  (`core/radio_link.cpp`): answer only with a recognised roster id, else stay silent (owner decision
+  2026-12-12). What remains UNVERIFIED is only that this has not been exercised on real radios.
 - `include/board_pins.h` is now **reconciled against the restored KiCad connection lists** in
   `hardware/` (both boards), and `tools/test_pins.py` enforces it in `make test`. Every ADR-node and
   Sync Master net matches the CSV (node SPI1 radio 26/27/39, Sync Master SPI radio 11/12/13, ext
@@ -532,6 +537,17 @@ from the role flag.
   images build at `-Wall -Wextra`, and `pio test -e native` builds, with **zero warnings**.
 
 ### Radio-protocol verification findings (carry forward)
+- **Roll-call identity honesty — FIXED (owner decision 2026-12-12, silent until provisioned).** A node
+  answers the Sync Master roll-call (0xAE ping) in a slot derived from its SD `node_id`'s index in the
+  12-entry roster. The node code used to carry a `kNodeIndex=0` placeholder: a node with **no**
+  `node_id` replied **as `PLT-FL`** (a false "present" for that corner), and an unrostered id was
+  coerced into **slot 0** (collision). The reply decision is now `rollCallReplyPlan()`
+  (`core/radio_link.cpp`): a node answers **only** with a recognised roster id; an
+  un-provisioned/unrostered node stays **silent** rather than masquerade or collide. Receive is never
+  gated, so a silent node still logs; the master shows it as non-answering (honest). `kNodeIndex` and
+  `nodeRollCallId()` were removed. Host-tested by `test_radio_safety` (`test_rollcall_silent_*`,
+  `test_rollcall_replies_in_assigned_slot_for_rostered_id`), shown to fail against the old
+  masquerade/coerce behaviour. Not yet exercised on real radios.
 - **Node transmit inhibit added (was a gap).** Before this pass only the Sync Master had a transmit
   inhibit; the node's reply path (`serviceReplyQueue` → `g_radio.send`) had none, so a node could
   transmit in/near an aircraft. `NodeLink` now owns a transmit inhibit (default **INHIBITED**),
@@ -580,8 +596,10 @@ from the role flag.
    the restored `SyncMaster.ino` (5-vector diff identical, pinned by `test_golden_vectors`). The
    **LoRa radio parameters** were decided with the owner (919.9 MHz, BW500, 20 dBm) but remain
    `UNCONFIRMED - ACMA LIPD` until checked against the class licence (and any Defence clearance). The
-   **node-id → roll-call index** mapping (`kNodeIndex`, OQ #9) is still open (naming convention now
-   known from the reference: `PLT-*`, `LOAD-*`, `CANOPY`, `EXTRACT`).
+   **node-id → roll-call index** mapping is now **RESOLVED**: a node's roll-call identity is its SD
+   calibration `node_id` looked up in the fixed roster (`config::kExpectedNodeIds`) via
+   `rollCallReplyPlan()`; the `kNodeIndex=0` placeholder is removed and an un-provisioned/unrostered
+   node stays silent (owner decision 2026-12-12) instead of masquerading as `PLT-FL`.
 3. **ADS1220 multi-channel — RESOLVED** (see **Sampling architecture**): the DRDY falling edge is the
    sample clock on force nodes (timestamp + read in the interrupt); the 5-channel TENSION node uses a
    common external clock on pin 33 with channel-0 DRDY (pin 15) as the shared sample clock, an

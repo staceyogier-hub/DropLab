@@ -35,6 +35,17 @@ namespace adis {
 int expectedNodeIndex(const char* id);
 std::uint32_t replySlotOffsetMs(int expected_index);
 
+// Decide whether a node answers the Sync Master roll-call, and in which slot.
+// A node answers ONLY when `id` is one of the fixed roster entries
+// (config::kExpectedNodeIds). An un-provisioned node (null/empty id) or one
+// whose id is not in the roster stays SILENT (returns false) rather than reply
+// under another node's identity or collide in slot 0 — either of which would
+// inject a false/duplicate "present" into the master's roll-call. On a match,
+// writes the reply time offset to *slot_ms (when non-null) and returns true.
+// (Owner decision 2026-12-12: silent until provisioned. Receive is never gated,
+// so a silent node still logs; the master shows it as non-answering.)
+bool rollCallReplyPlan(const char* id, std::uint32_t* slot_ms);
+
 class NodeLink {
  public:
   // Process a received COMMAND frame (0xAD). Returns true and fills `pkt` only if

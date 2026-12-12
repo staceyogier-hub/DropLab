@@ -168,9 +168,13 @@ REPLY "ADR-07"   : AE 41 44 52 2D 30 37 00 00 03 27 03 D2 04 00 00 00 00 01 00 5
                    time_source=3, time_err_us=1234, overrun_count=65536
 ```
 
-> The `ADR-07` above is an illustrative `node_id` chosen to pin the wire bytes; it
-> is **not** a roster entry. The live roll-call (`config::kExpectedNodeIds`) is
-> `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`, `CANOPY`, `EXTRACT`, `TENSION`.
+> The `ADR-07` above is an illustrative `node_id` chosen to pin the wire bytes of
+> the reply **frame encoding** (`buildReply`); it is **not** a roster entry, and the
+> encoding is independent of the transmit decision. A real node only *transmits* a
+> reply when its id is a roster entry (§9, `rollCallReplyPlan`), so it would never
+> actually send a frame carrying `ADR-07`. The live roll-call
+> (`config::kExpectedNodeIds`) is `PLT-FL/FR/RL/RR`, `LOAD-FL/FR/RL/RR`, `LOAD-CT`,
+> `CANOPY`, `EXTRACT`, `TENSION`.
 
 ---
 
@@ -255,6 +259,19 @@ centre.
   (`replySlotOffsetMs = index × kReplySlotMs`, 100 ms), so up to
   `kExpectedNodeCount` (12) replies never collide. At 500 kHz one 22-byte reply is
   ~14.1 ms, comfortably inside a 100 ms slot.
+* **A node answers only with a recognised roster id (silent until provisioned —
+  owner decision 2026-12-12).** The reply decision is `rollCallReplyPlan(id, &slot)`
+  (`core/radio_link.cpp`): it answers only when the node's SD calibration `node_id`
+  is one of the 12 roster entries, and derives the slot from that index. A node with
+  **no** `node_id`, or an id **not** in the roster (e.g. a bench id, or a `SLING-*`
+  CSV row id — which is a channel label, not a roll-call id), stays **silent** — it
+  must never reply under another node's identity (which would be a false "present")
+  or in a slot it does not own (a collision). Receive is never gated, so a silent
+  node still receives arm/trigger/sync and logs; the master simply lists it as not
+  answering, the honest signal to fix its `CALIB.TXT`. Host-tested by
+  `test_radio_safety` (`test_rollcall_silent_without_node_id`,
+  `test_rollcall_silent_for_unrostered_id`,
+  `test_rollcall_replies_in_assigned_slot_for_rostered_id`).
 * The master records **per expected node** whether it was heard (`MasterLink::Slot.seen`).
   The console `nodes` command prints each expected id as `HEARD` or `-----`, so the
   operator sees exactly **which nodes have not answered**

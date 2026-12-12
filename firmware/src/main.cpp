@@ -69,10 +69,6 @@ constexpr std::uint32_t kFirmwareVersion = (1u << 16) | (1u << 8) | 0u;  // 1.1.
 const char* const kVersionString = "1.1.0";
 
 // This node's index in the Sync Master roll-call (0..kExpectedNodeCount-1).
-// UNVERIFIED placeholder: the real per-unit id/index comes from the SD
-// calibration file (Rule 8, open question #9); 0 until that mapping is defined.
-constexpr std::uint8_t kNodeIndex = 0;
-
 // --- hardware + core objects ---
 TeensyClock g_clock;
 Timebase g_time;  // disciplined UTC timebase (Rule 6); defaults from config.h
@@ -345,12 +341,6 @@ std::uint32_t g_reply_at_ms = 0;
 std::size_t g_reply_len = 0;
 std::uint8_t g_reply_buf[control::kReplyWireSize];
 
-// This node's roll-call identity. Until the SD calibration file defines the
-// per-unit id (Rule 8, open question #9), fall back to the expected id for
-// kNodeIndex — an UNVERIFIED placeholder.
-const char* nodeRollCallId() {
-  return g_cal.hasNodeId() ? g_cal.nodeId() : config::kExpectedNodeIds[kNodeIndex];
-}
 
 // Bounded, always-NUL-terminating copy into a fixed wire field. Same result as
 // snprintf(dst, cap, "%s", src) but without the -Wformat-truncation diagnostic
@@ -390,10 +380,19 @@ void handleRadio(const control::Packet& p) {
       g_time.onBeacon(g_clock.ticks(), p.epoch);
       break;
     case control::Command::Ping: {
+      // Answer the roll-call ONLY with a recognised roster node_id. An
+      // un-provisioned node (no SD node_id) or one whose id is not in the
+      // 12-entry roster stays SILENT (owner decision 2026-12-12) rather than
+      // reply under another node's identity or collide in slot 0 — either would
+      // inject a false "present" into the master's roll-call. Receive is never
+      // gated, so the node still logs; the master shows it as non-answering.
+      const char* rcid = g_cal.hasNodeId() ? g_cal.nodeId() : nullptr;
+      std::uint32_t slot_ms = 0;
+      if (!rollCallReplyPlan(rcid, &slot_ms)) break;  // silent until provisioned
       // Build this node's 0xAE reply (identity + housekeeping — telemetry, not
       // sensor data, Rule 1) and queue it for our ID-derived slot.
       control::NodeReply r;
-      setIdField(r.node_id, sizeof r.node_id, nodeRollCallId());
+      setIdField(r.node_id, sizeof r.node_id, rcid);
       r.state = static_cast<std::uint8_t>(g_ctrl.state());
       long dv = std::lround(g_power.volts() * 10.0f);
       if (dv < 0) dv = 0;
@@ -405,8 +404,7 @@ void handleRadio(const control::Packet& p) {
       r.time_err_us = static_cast<std::uint32_t>(eus);
       r.overrun_count = static_cast<std::uint32_t>(g_sampler.overruns());
       g_reply_len = g_link.buildReply(r, g_reply_buf, sizeof g_reply_buf);
-      const int idx = expectedNodeIndex(r.node_id);
-      g_reply_at_ms = millis() + replySlotOffsetMs(idx < 0 ? 0 : idx);
+      g_reply_at_ms = millis() + slot_ms;
       g_reply_pending = (g_reply_len > 0);
       break;
     }

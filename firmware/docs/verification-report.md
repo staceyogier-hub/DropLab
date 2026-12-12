@@ -364,14 +364,15 @@ Reproducible `.hex` of the five production images after the full V9 reconciliati
 (3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, the roll-call rename
 to the reference scheme, **and** the added `TENSION` roll-call entry, count 12).
 All five differ from the V1–V8 build — the roster changes touch the Sync Master
-image too. The table was refreshed three more times after V9: once for the
+image too. The table was refreshed four more times after V9: once for the
 `master_app.cpp` host-build warning fix (Sync Master only), once for the
 open-question-#10 log-naming / tail-recovery change (all five — it adds two
 virtual methods, `truncate()`/`exists()`, to `hal::ILogSink`, changing the sink
-vtable in every image that instantiates a sink), and once for the
-open-question-#12 RTC-anchor honesty fix below (all five — it changes the shared
-boot path in `src/main.cpp`, linked by all four `adr_*` images, and
-`src/syncmaster.cpp`). These are the current `.hex`.
+vtable in every image that instantiates a sink), once for the open-question-#12
+RTC-anchor honesty fix (all five — the shared boot path in `src/main.cpp`, linked
+by all four `adr_*` images, and `src/syncmaster.cpp`), and once for the roll-call
+identity honesty fix below (all five — `src/core/radio_link.cpp` gains
+`rollCallReplyPlan()` and is linked by every image). These are the current `.hex`.
 
 **OQ#10 — log file naming / rotation + tail recovery (resolved).** Captures are
 named `<id>_<index>.BIN` with a monotonic, EEPROM-persisted index and are opened
@@ -411,13 +412,32 @@ constant `kBeaconRadioLatencyS` (airtime only — the TX/RX processing delay is 
 yet folded in). The beacon feed itself (`onBeacon`, node `Sync` handler) is wired
 and carries the master's f64 UTC.
 
+**Roll-call identity honesty (resolved; owner decision 2026-12-12 — silent until
+provisioned).** A node answers the Sync Master roll-call (0xAE ping) in a reply
+time-slot derived from its SD calibration `node_id`'s index in the fixed 12-entry
+roster (`config::kExpectedNodeIds`). The node code previously had a `kNodeIndex=0`
+placeholder: a node with **no** `node_id` fell back to the first roster entry and
+replied **as `PLT-FL`** — a false "present" for that platform corner — and a node
+whose id was not in the roster was coerced into **slot 0**, colliding with
+`PLT-FL`'s real slot. The decision is now `rollCallReplyPlan()`
+(`core/radio_link.cpp`): a node answers **only** when its id is a recognised
+roster entry; an un-provisioned (null/empty) or unrostered id makes the node stay
+**silent** rather than masquerade or collide. Receive is never gated, so a silent
+node still logs; the master shows it as non-answering (the honest signal to
+provision `CALIB.TXT`). The `kNodeIndex` placeholder and its `nodeRollCallId()`
+fallback were removed. Host-tested by `test_radio_safety`
+(`test_rollcall_silent_without_node_id`, `test_rollcall_silent_for_unrostered_id`,
+`test_rollcall_replies_in_assigned_slot_for_rostered_id`). Bench note: a box set
+to a non-roster id (e.g. `BENCH-STRUCT`) will not answer roll-call — use a real
+roster id to exercise it.
+
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
-| adr_struct | `18b2df855b183ffb97fc242218572683ef957cf7b4e7741b02836054327c1033` |
-| adr_canopy | `166bacce0769e46d595c35c7805ae2d3cf9468a0d0884b657a846d8685ff823d` |
-| adr_extract | `9b5dbaeba3cc61eddc1aab845d93c161a250916ceb0d3a922ec54cca67477671` |
-| adr_tension | `15a8ac46ef3e31fd9dd8b5cad2e4376879d0e300c19707bc3b5ebe9dd08b6d7a` |
-| syncmaster | `daa4aa50ccf26629fd3b0f53e5320fc2684ee4dcdb16e29fbdb31542f9a173dd` |
+| adr_struct | `9dd4126b59a63a1d4d22d7e23c2aaccb2438bb9dfd109cf9ba1f0ff830d80a07` |
+| adr_canopy | `f6586fdaeabf01e8c97e0b20544c79d2ebd87a80e7bde4388dfea4f39da05570` |
+| adr_extract | `3b7d60428ab84fe0de5fd9b9d440be14c3c1e94ca2da24646edab94a07a52ce7` |
+| adr_tension | `43176cca4342893e3085a02290c507a7b43b871b1e58fa373cc68abfd26ce130` |
+| syncmaster | `98dc9fbe568266d8a337c7636411d5e5b38322812962f405ab1fb431816750d6` |
 
 ---
 

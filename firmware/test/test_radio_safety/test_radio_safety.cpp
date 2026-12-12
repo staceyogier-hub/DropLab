@@ -270,6 +270,46 @@ void test_node_single_transmit_choke_and_receive_while_inhibited() {
   TEST_ASSERT_EQUAL_INT(1, radio.sends);  // unchanged
 }
 
+// item 9  roll-call identity honesty (owner decision 2026-12-12): a node answers
+// the roll-call ONLY with a recognised roster id. An un-provisioned node (no
+// node_id) or one whose id is not in the 12-entry roster stays SILENT rather
+// than reply under another node's identity (false "present") or collide in
+// slot 0. rollCallReplyPlan() is the single decision both main.cpp and the test
+// use.
+
+// A node with no id (null) or an empty id must not answer — and must not touch
+// the caller's slot value.
+void test_rollcall_silent_without_node_id() {
+  std::uint32_t slot = 0xFFFFFFFFu;
+  TEST_ASSERT_FALSE(rollCallReplyPlan(nullptr, &slot));
+  TEST_ASSERT_FALSE(rollCallReplyPlan("", &slot));
+  TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFFu, slot);  // untouched on a silent decision
+}
+
+// An id that is not one of the roster entries must not answer — a bench id and a
+// sling-leg CSV row id are both NOT roll-call roster ids.
+void test_rollcall_silent_for_unrostered_id() {
+  std::uint32_t slot = 7u;
+  TEST_ASSERT_FALSE(rollCallReplyPlan("BENCH-STRUCT", &slot));
+  TEST_ASSERT_FALSE(rollCallReplyPlan("SLING-L1", &slot));
+  TEST_ASSERT_EQUAL_UINT32(7u, slot);
+}
+
+// A rostered id answers in the slot derived from its roster index — slot 0 for
+// the first entry, and matching the shared replySlotOffsetMs() for a later one
+// (so both ends agree on the slot).
+void test_rollcall_replies_in_assigned_slot_for_rostered_id() {
+  std::uint32_t slot = 0xFFFFFFFFu;
+  TEST_ASSERT_TRUE(rollCallReplyPlan(config::kExpectedNodeIds[0], &slot));
+  TEST_ASSERT_EQUAL_UINT32(0u, slot);
+
+  const int i = expectedNodeIndex("CANOPY");
+  TEST_ASSERT_TRUE(i > 0);  // CANOPY is a mid-roster entry
+  slot = 0u;
+  TEST_ASSERT_TRUE(rollCallReplyPlan("CANOPY", &slot));
+  TEST_ASSERT_EQUAL_UINT32(replySlotOffsetMs(i), slot);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_single_bit_flip_never_arms_triggers_disarms);
@@ -279,5 +319,8 @@ int main(int, char**) {
   RUN_TEST(test_node_hears_nothing_keeps_state_and_keeps_logging);
   RUN_TEST(test_node_transmitter_inhibited_by_default_no_hal_send);
   RUN_TEST(test_node_single_transmit_choke_and_receive_while_inhibited);
+  RUN_TEST(test_rollcall_silent_without_node_id);
+  RUN_TEST(test_rollcall_silent_for_unrostered_id);
+  RUN_TEST(test_rollcall_replies_in_assigned_slot_for_rostered_id);
   return UNITY_END();
 }

@@ -23,6 +23,13 @@ std::uint32_t replySlotOffsetMs(int expected_index) {
   return static_cast<std::uint32_t>(expected_index) * config::kReplySlotMs;
 }
 
+bool rollCallReplyPlan(const char* id, std::uint32_t* slot_ms) {
+  const int idx = expectedNodeIndex(id);  // null, empty and unrostered -> -1
+  if (idx < 0) return false;               // silent until provisioned
+  if (slot_ms) *slot_ms = replySlotOffsetMs(idx);
+  return true;
+}
+
 // --- NodeLink ---------------------------------------------------------------
 bool NodeLink::onFrame(const std::uint8_t* buf, std::size_t len,
                        control::Packet& pkt) {
