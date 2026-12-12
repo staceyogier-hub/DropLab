@@ -152,10 +152,10 @@ native host build. (An earlier `int` clamp (commit `507fd57`) only silenced it w
 the `-O2` Teensy images; `pio test -e native` at `-O0` still flagged all three `snprintf`s.)
 Host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp. Verified
 this session: `pio run` + the two fake images report **0 warnings** (`grep -c warning:` over each
-build log) and `pio test -e native` is **0 warnings, 130/130 host tests passing**. The sampling path
+build log) and `pio test -e native` is **0 warnings, 143/143 host tests passing**. The sampling path
 and the timebase compile clean. The
 full test gate (`make test`) is
-**130/130 Unity host tests passing** across 21 suites (ring buffer, pre-trigger window, sample
+**143/143 Unity host tests passing** across 22 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
 trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-full latch**
@@ -168,11 +168,14 @@ cross-check** (`test_channel_sync`), ADS1220 command/register/decode helpers, **
 vectors** (`test_golden_vectors`: arm/trigger/sync + reply, byte-for-byte), **radio safety
 behaviours** (`test_radio_safety`: single-bit-flip rejection, valid-CRC-wrong-magic, replayed-arm,
 disarm-while-logging, hears-nothing-keeps-logging, node-transmit-inhibit), **spectrum/EIRP/PSD +
-beacon-latency guard** (`test_spectrum`)) **plus the host
+beacon-latency guard** (`test_spectrum`), **log file naming + finish()-truncates-tail**
+(`test_log_naming`: `<id>_<index>.BIN`, sanitised/capped id, next-free-index probe, truncate-on-finish
+after the footer)) **plus the host
 round-trip integration test**
 (`tools/test_roundtrip.py`: firmware-written file → `adr2csv.py` bit-exact for values and exact to
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
-gap reported) **plus the uniform-resample / measured-rate test** (`tools/test_resample.py`: a ±2 %
+gap reported; **a pre-allocated power-loss tail recovered** — records salvaged, unwritten padding
+stopped at and reported, open question #10) **plus the uniform-resample / measured-rate test** (`tools/test_resample.py`: a ±2 %
 off-nominal converter produces gap-free rows that `adr2csv --resample` maps to a uniform grid and
 reports the measured rate — 2040 Hz fast, 1960 Hz slow) **plus the per-role end-to-end
 "what is sampled is what comes out" test** (`tools/test_end_to_end.py`:
@@ -311,7 +314,7 @@ firmware/
     core/            # framework-free headers (host-testable)
       ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h  sample_stats.h
       timebase.h  triggers.h  node_state.h  watchdog.h  calibration.h  ads1220.h
-      console_parser.h  control_packet.h  radio_link.h  log_format.h  log_writer.h
+      console_parser.h  control_packet.h  radio_link.h  log_format.h  log_naming.h  log_writer.h
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
     app/             # Teensy app headers: sampling/serial_console/power/node_watchdog
                      #   + fake_target_sensors.h + teensy_clock.h + interval_scheduler.h
@@ -325,8 +328,8 @@ firmware/
     drivers/         # Teensy HAL drivers: sd_log_sink.cpp (real, SdFat), battery_adc.cpp,
                      #   ads1220_load_adc.cpp (real, SPI), rfm95_radio.cpp (stub); other sensors TBD
   test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
-                     #   log_format/ log_writer_cardfull/ node_state/ watchdog/ calibration/
-                     #   console/ radio/ ads1220
+                     #   log_format/ log_writer_cardfull/ log_naming/ node_state/ watchdog/
+                     #   calibration/ console/ radio/ ads1220
   tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
                      #   make_capture.cpp (generator), make_waveform_capture.cpp (per-role
                      #   end-to-end generator, drives the REAL sampling path), test_roundtrip.py,
@@ -370,10 +373,13 @@ from the role flag.
   **ADS1220 helpers** (`core/ads1220.h`: command encoders, register values, 24-bit sign-extension and
   the data-format maths), and the
   versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger, time-state
-  and write-latency records) — plus the HAL interfaces + fakes (`MemoryLogSink`). The host tools are
-  real: `adr2csv.py` (binary → DropLab CSV), `adr_report.py` (bench report), `make_capture.cpp`
-  (generator using the real log code) and `test_roundtrip.py`. The `SdLogSink` driver is verified
-  against SdFat 2.3.1 sources (incl. `FsFile::preAllocate` for Rule 7).
+  and write-latency records, truncated to the written length on `finish()`), the **log file naming**
+  helper (`core/log_naming.h`: non-destructive `<id>_<index>.BIN`, OQ#10) — plus the HAL interfaces +
+  fakes (`MemoryLogSink`). The host tools are
+  real: `adr2csv.py` (binary → DropLab CSV, with power-loss tail recovery), `adr_report.py` (bench
+  report), `make_capture.cpp` (generator using the real log code) and `test_roundtrip.py`. The
+  `SdLogSink` driver is verified against SdFat 2.3.1 sources (incl. `FsFile::preAllocate` /
+  `truncate()` / `exists()` for Rule 7 + OQ#10).
 - **Wired (real logic, HW layer thin / UNVERIFIED):** `main.cpp` (node) wires the full capture path
   (hardware-timed `IntervalTimerScheduler` → sampler → ring → `LogWriter` → `SdLogSink`, ~1 Hz flush)
   to the state machine, calibration, console, power and radio link, with SD write-latency
@@ -594,7 +600,18 @@ from the role flag.
    carries **only** per-unit values (identity + load zero/scale); trigger thresholds/windows are
    **per-role build-time** in `config.h`, **not** SD-settable (an earlier "SD-overridable thresholds"
    note was inaccurate and is corrected in `config.h`, `verification-report.md` and `PROVENANCE.md`).
-10. **Log file naming / rotation** and tail recovery after power loss on impact.
+10. **Log file naming / rotation + tail recovery — RESOLVED.** Captures are named
+    `<id>_<index>.BIN` (reference `<nodeId>_<...>` scheme; `<id>` = SD cal node_id
+    else role name, sanitised/capped at 16; `<index>` = monotonic, EEPROM-persisted,
+    zero-padded). The open probes past any existing index and uses `O_CREAT|O_EXCL`,
+    so a wrap or EEPROM reset can **never** overwrite an older capture (the old
+    `ADRLOG%02u` + `O_TRUNC` could). `LogWriter::finish()` calls `sink.truncate()`
+    after the footer so a clean capture ends at the footer with no pre-allocated
+    padding; a power loss skips `finish()`, and `tools/adr2csv.py` recovers that
+    file by stopping at the unwritten tail and salvaging the intact records
+    (assumes a freshly formatted card — see `docs/log-format.md` and
+    `docs/hardware-day.md`). Host-tested: `test_log_naming`, `test_roundtrip.py`
+    case 5. SdFat `truncate()` behaviour is source-confirmed but **not hardware-run**.
 11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
     sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;
     confirm it matches what the DropLab analyser expects once the reference is restored.

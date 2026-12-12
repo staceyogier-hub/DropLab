@@ -45,6 +45,7 @@
 #include "core/console_parser.h"
 #include "core/control_packet.h"
 #include "core/log_format.h"
+#include "core/log_naming.h"
 #include "core/log_writer.h"
 #include "core/node_state.h"
 #include "core/radio_link.h"
@@ -76,6 +77,8 @@ TeensyClock g_clock;
 Timebase g_time;  // disciplined UTC timebase (Rule 6); defaults from config.h
 drivers::SdLogSink g_sink;
 LogWriter g_writer(g_sink);
+// Name of the capture file currently open, for the console `arm` reply / status.
+char g_open_name[lognaming::kMaxLogNameLen] = {0};
 // Force nodes (CANOPY/EXTRACT/TENSION) clock each sample off the ADS1220 DRDY edge
 // (open question #3, resolved); STRUCT keeps the IntervalTimer. The fake-sensor
 // bench images have no real DRDY, so they stay on the IntervalTimer too.
@@ -219,10 +222,20 @@ std::uint64_t preallocBytes() {
 // Apply a controller decision to the log/SD layer.
 void applyOutcome(const NodeOutcome& o) {
   if (o.open_file) {
-    char name[16];
-    std::snprintf(name, sizeof name, "ADRLOG%02lu.BIN",
-                  static_cast<unsigned long>(o.file_index % 100u));
-    if (g_sink.openPath(name)) {
+    // Non-destructive naming (open question #10): "<id>_<index>.BIN" where <id>
+    // is this file's own header node_id and <index> is the monotonic,
+    // EEPROM-persisted counter. Pick the first index >= the counter whose name
+    // does NOT already exist on the card, so a wrap or an EEPROM reset can never
+    // overwrite an older capture; openPath() then opens it O_EXCL.
+    const char* id = g_cal.hasNodeId() ? g_cal.nodeId() : config::kRoleName;
+    std::uint32_t used = o.file_index;
+    char name[lognaming::kMaxLogNameLen];
+    const bool got = lognaming::nextFreeIndex(
+        id, o.file_index, [](const char* p) { return g_sink.exists(p); },
+        10000u, &used);
+    if (got && lognaming::formatLogName(name, sizeof name, id, used) > 0 &&
+        g_sink.openPath(name)) {
+      std::snprintf(g_open_name, sizeof g_open_name, "%s", name);
       // If the header/pre-allocation cannot be written (card full or failing at
       // arm), do NOT enter a capture believing a file is open: raise a fault so
       // the node refuses to arm rather than log nothing (Rule 4).
@@ -235,11 +248,14 @@ void applyOutcome(const NodeOutcome& o) {
     } else {
       g_ctrl.setCardReady(false);
       g_ctrl.setFault(true);
-      Serial.println(F("FAULT: could not create log file on SD"));
+      Serial.println(F("FAULT: could not create log file on SD (card full?)"));
     }
+    // Persist the NEXT index past the one actually used so a reboot continues
+    // the monotonic sequence and skips the file just written.
+    g_ctrl.seedFileIndex(used + 1u);
+    g_ps.next_index = g_ctrl.nextFileIndex();
     g_wlat_max_us = 0;  // fresh write-latency accounting for the new file
     g_wlat_bursts = 0;
-    g_ps.next_index = g_ctrl.nextFileIndex();
     persist();
   }
   if (o.flush_pretrigger && g_writer.open()) g_sampler.flushPretrigger(g_writer);
@@ -535,9 +551,8 @@ class ConsoleHandler : public IConsoleHandler {
           out.print(F("arm refused: "));
           out.println(NodeController::refusalName(o.refusal));
         } else {
-          out.print(F("armed, file ADRLOG"));
-          out.print(static_cast<unsigned long>(g_ctrl.currentFileIndex() % 100u));
-          out.println(F(".BIN"));
+          out.print(F("armed, file "));
+          out.println(g_open_name[0] ? g_open_name : "(none)");
         }
         break;
       }

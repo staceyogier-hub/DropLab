@@ -2,9 +2,10 @@
 //
 // Verified against SdFat 2.3.1 sources in .pio/libdeps (Rule 11): SdFs::begin
 // (SdioConfig), freeClusterCount()/bytesPerCluster()/ls(print_t*, LS_SIZE),
-// FsFile::open(path, oflag), write(buf,count), sync()/flush(), close(),
-// preAllocate(uint64), read(buf,count), operator bool()/isOpen(); oflags and
-// LS_SIZE in common/FsApiConstants.h.
+// exists(path); FsFile::open(path, oflag), write(buf,count), sync()/flush(),
+// close(), preAllocate(uint64), truncate() (sets fileSize = current position),
+// read(buf,count), operator bool()/isOpen(); oflags and LS_SIZE in
+// common/FsApiConstants.h.
 #include "drivers/sd_log_sink.h"
 
 #if defined(ARDUINO)
@@ -27,10 +28,13 @@ bool SdLogSink::begin() {
   return mounted_;
 }
 
+// Create a NEW capture file. O_EXCL means open fails if the name already exists,
+// so a fresh capture can NEVER truncate an older one (the caller picks a free
+// index with lognaming::nextFreeIndex first; O_EXCL is the belt-and-braces).
 bool SdLogSink::openPath(const char* path) {
   if (!mounted_ && !begin()) return false;
   if (g_file) g_file.close();
-  return g_file.open(path, O_WRONLY | O_CREAT | O_TRUNC);
+  return g_file.open(path, O_WRONLY | O_CREAT | O_EXCL);
 }
 
 bool SdLogSink::write(const std::uint8_t* data, std::size_t len) {
@@ -52,6 +56,19 @@ bool SdLogSink::close() {
 bool SdLogSink::preallocate(std::uint64_t bytes) {
   if (bytes == 0) return true;
   return g_file.preAllocate(bytes);
+}
+
+// FsFile::truncate() sets the file size to the current write position, freeing
+// the unwritten pre-allocated tail. Called from LogWriter::finish() after the
+// footer so a cleanly-closed capture ends exactly at the footer (no padding).
+bool SdLogSink::truncate() {
+  if (!g_file) return true;  // nothing open -> nothing to shrink
+  return g_file.truncate();
+}
+
+bool SdLogSink::exists(const char* path) {
+  if (!mounted_ && !begin()) return false;
+  return g_sd.exists(path);
 }
 
 std::uint64_t SdLogSink::freeBytes() {

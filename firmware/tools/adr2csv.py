@@ -154,7 +154,7 @@ def parse_footer(buf):
     }
 
 
-def walk_records(area, header):
+def walk_records(area, header, recover=False):
     """Parse records.
 
     Returns (samples, triggers, timestates, latencies, truncated_bytes) where
@@ -212,6 +212,17 @@ def walk_records(area, header):
             latencies.append((t_us, max_write_us, burst_count))
             pos += WRITELATENCY_RECORD_SIZE
         else:
+            if recover:
+                # No footer -> power loss: finish()/truncate() never ran, so the
+                # tail is the unwritten pre-allocated extent (zeros on a freshly
+                # formatted card) or stale data from a previous file. Record
+                # types are 1..4, so a 0 (or any non-record byte) marks the end
+                # of valid data. Stop here; the records before it are intact and
+                # are salvaged (tail recovery, open question #10).
+                truncated = n - pos
+                break
+            # With a footer present the record area is exact, so an unknown type
+            # is genuine corruption / misalignment, not an unwritten tail.
             raise FormatError(
                 "unknown record type %d at record-area offset %d "
                 "(stream corrupt or misaligned)" % (rtype, pos))
@@ -318,15 +329,25 @@ def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
 
     if footer is not None:
         area = buf[HEADER_SIZE:len(buf) - FOOTER_SIZE]
+        recover = False
     else:
         area = buf[HEADER_SIZE:]
+        recover = True
         warnings.append("no valid footer (power loss / truncation): record-area "
                         "CRC and overrun count cannot be checked")
 
-    samples, triggers, timestates, latencies, truncated = walk_records(area, header)
+    samples, triggers, timestates, latencies, truncated = walk_records(
+        area, header, recover=recover)
     if truncated:
-        warnings.append("record area truncated: %d trailing byte(s) are a "
-                        "partial record and were skipped" % truncated)
+        if recover:
+            warnings.append(
+                "record area truncated at %d trailing byte(s) after the last "
+                "complete record — a partial record or the unwritten "
+                "pre-allocated tail (power loss); the intact records before it "
+                "were salvaged" % truncated)
+        else:
+            warnings.append("record area truncated: %d trailing byte(s) are a "
+                            "partial record and were skipped" % truncated)
 
     # Record-area CRC (integrity): only possible with a footer.
     if footer is not None:

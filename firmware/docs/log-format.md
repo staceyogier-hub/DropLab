@@ -234,3 +234,49 @@ Check value: `CRC32("123456789") = 0xCBF43926`.
   both to warnings). A failed CRC and a bad header are always fatal.
 - Copes with a **missing footer**: it processes the intact records and warns that
   integrity (CRC) and overruns could not be checked.
+- Recovers a **pre-allocated tail** (power loss, no footer): record types are
+  `1..4`, so in recovery mode the converter stops at the first non-record byte
+  (the unwritten extent — zeros on a freshly formatted card) and salvages the
+  records before it, reporting the ignored tail. See naming/recovery below.
+
+## File naming and power-loss recovery (open question #10)
+
+**Filename.** Each capture is its own file named **`<id>_<index>.BIN`** in the SD
+root, where `<id>` is the node's log identity (the SD calibration `node_id` if
+set, else the role name; sanitised to `[A-Za-z0-9_-]`, capped at 16 chars — see
+`core/log_naming.h`) and `<index>` is a monotonic counter zero-padded to six
+digits (more digits if it ever exceeds that; still unique). This follows the
+reference scheme (`<nodeId>_<...>`); the UTC start time is carried in the header
+(`start_utc_us`), not the filename, because the clock may not be valid at arm.
+
+**One file per capture, never overwritten.** The index is persisted in EEPROM and
+advanced per capture, so a watchdog restart mid-capture opens the *next* index (a
+second, non-overlapping file). Before opening, the firmware probes past any index
+whose file already exists and opens the first free one with `O_CREAT|O_EXCL`, so a
+counter wrap or a blank/corrupt EEPROM can **never** truncate an older capture.
+(The earlier `ADRLOG%02u.BIN` + `O_TRUNC` scheme could silently overwrite after
+100 captures or an EEPROM reset.)
+
+**Pre-allocation and clean close.** On arm the file is pre-allocated to the
+worst-case size (`(pretrigger+post) × rate × record_size + header + footer`) so
+the on-impact writes land in a contiguous extent (Rule 7). Pre-allocation sets the
+file length to that full size, so `LogWriter::finish()` calls `sink.truncate()`
+after writing the footer to shrink the file to exactly the bytes written — a
+cleanly closed capture ends at the footer with no padding.
+
+**Power-loss recovery.** A power loss on impact skips `finish()`, so that file
+keeps its pre-allocated tail (and has no footer). `tools/adr2csv.py` recovers it:
+with no valid footer it enters recovery mode, walks the intact records, and stops
+at the first non-record byte — the unwritten tail — salvaging everything before
+it and reporting the ignored bytes. The ≤ 1 s of data since the last ~1 Hz
+`flush()` is the only loss. **Assumption:** a freshly formatted card, whose
+unwritten extent reads as zeros (record type `0`, not a valid type). On a *reused*
+card the tail may hold stale data whose first byte looks like a valid record type;
+recovery then stops at the first byte that does not — still salvaging the intact
+prefix, but without the record-area CRC a clean footer would provide. **Format the
+card before each drop** (`docs/hardware-day.md`).
+
+**Not hardware-run.** The naming/probe logic and the converter recovery are
+host-tested (`test/test_log_naming`, `tools/test_roundtrip.py` case 5).
+`FsFile::truncate()` is confirmed from the SdFat 2.3.1 source to set the file size
+to the current write position, but has not been exercised on a physical card.

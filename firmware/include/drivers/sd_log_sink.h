@@ -27,11 +27,13 @@ class SdLogSink : public hal::ILogSink {
   SdLogSink() = default;
 
   bool begin() override;             // mount the card (idempotent)
-  bool openPath(const char* path);   // open/truncate a capture file (mounts first)
+  bool openPath(const char* path);   // create a NEW capture file, O_EXCL (mounts first)
   bool write(const std::uint8_t* data, std::size_t len) override;
   bool flush() override;
   bool close() override;
   bool preallocate(std::uint64_t bytes) override;  // on arm (Rule 7)
+  bool truncate() override;          // shrink to written length on finish()
+  bool exists(const char* path) override;  // probe before opening a new file
 
   bool mounted() const { return mounted_; }
   std::uint64_t freeBytes();                 // for `status`

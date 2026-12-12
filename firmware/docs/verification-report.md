@@ -364,19 +364,36 @@ Reproducible `.hex` of the five production images after the full V9 reconciliati
 (3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, the roll-call rename
 to the reference scheme, **and** the added `TENSION` roll-call entry, count 12).
 All five differ from the V1–V8 build — the roster changes touch the Sync Master
-image too. The `syncmaster` hash was refreshed once more after the
-`master_app.cpp` host-build warning fix (see §2 item 6); the four `adr_*` images
-do not link `MasterController`, so they are unchanged by that fix (and were
-byte-identical through the SD-calibration-format documentation change, which
-touched only comments/docs/tests).
+image too. The table was refreshed twice more after V9: once for the
+`master_app.cpp` host-build warning fix (Sync Master only), and once for the
+open-question-#10 log-naming / tail-recovery change below. The latter adds two
+virtual methods (`truncate()`, `exists()`) to `hal::ILogSink`, which changes the
+sink vtable in **every** image that instantiates a sink (all four `adr_*` link
+`SdLogSink` for the capture file; `syncmaster` links it for its SD event log), so
+all five hashes moved together. These are the current `.hex`.
+
+**OQ#10 — log file naming / rotation + tail recovery (resolved).** Captures are
+named `<id>_<index>.BIN` with a monotonic, EEPROM-persisted index and are opened
+`O_CREAT|O_EXCL` after probing past any existing index (`core/log_naming.h`,
+host-tested by `test_log_naming`), so a wrap or an EEPROM reset can **never**
+overwrite an older capture (the previous `ADRLOG%02u` + `O_TRUNC` scheme could).
+`LogWriter::finish()` now calls `sink.truncate()` after the footer so a cleanly
+closed capture ends exactly at the footer with no pre-allocated padding; a power
+loss skips `finish()`, and `tools/adr2csv.py` recovers that file by stopping at
+the unwritten tail and salvaging the intact records (`test_roundtrip.py` case 5).
+Recovery assumes a **freshly formatted card** (unwritten extent reads as zeros);
+on a reused card stale tail data stops recovery at the first non-record byte —
+format the card before each drop (`docs/hardware-day.md`). SdFat-side truncate on
+real hardware is **not hardware-run**: `FsFile::truncate()` is source-confirmed to
+set the file size to the write position, but has not been exercised on a card.
 
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
-| adr_struct | `1b5a4348d86d6cc72a8366eab1c445545d1631be929c3ecb462797ce73278aee` |
-| adr_canopy | `ff9054b4e12320d19c09e82f9e13e4e4e62a3c56bcea8fdb7d4e585f6833cbf6` |
-| adr_extract | `7300cd52f735ba9202906f5972440d09929be9695d5651817e78fb70eb683d6a` |
-| adr_tension | `396c4c2c7c2814249e7c40a334d4846073d7ed29d7a83d8563138117fe0722d4` |
-| syncmaster | `356c741f9a2383d262dec703a3c4e26d78593b6d071e1fe58a782115e6abd6c9` |
+| adr_struct | `b19179c0ab8f255c8fd1d8407dfc10bc7a2d22219268bbe78b3dc8fdea557601` |
+| adr_canopy | `f060518ee76116320cb82921121600d0de515bca6935d142f8c5bbb5d3ffa5e7` |
+| adr_extract | `6130244da8268df1dfe2c940f0699c1c330ff28b24932563cdf4ec71d9c2f21f` |
+| adr_tension | `46714e8874585920e60cf4861467b5027e28b7111c992a17890e9aae8420b18e` |
+| syncmaster | `7fa7dd17d5e6dd6e2b753a309260b3801b02f776149fa8c5248a771b9dd3865e` |
 
 ---
 

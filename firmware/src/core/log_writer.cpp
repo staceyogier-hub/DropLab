@@ -95,7 +95,14 @@ bool LogWriter::finish(std::int64_t end_utc_us, std::uint64_t overrun_count) {
   std::uint8_t buf[logfmt::kFooterSize];
   const std::size_t n = logfmt::serialiseFooter(f, buf, sizeof(buf));
   if (n != logfmt::kFooterSize) return false;
-  const bool ok = sink_.write(buf, n) && sink_.flush();
+  bool ok = sink_.write(buf, n) && sink_.flush();
+  // Shrink the file to the bytes actually written so a cleanly-closed capture
+  // ends exactly at the footer, discarding the unwritten pre-allocated tail. A
+  // power loss skips finish(), so that file keeps its tail and is recovered by
+  // the converter (adr2csv stops at the padding). A truncate failure is folded
+  // into the return but is non-fatal: the footer is already written and the
+  // converter still salvages the records.
+  ok = sink_.truncate() && ok;
   sink_.close();
   open_ = false;
   return ok;

@@ -31,6 +31,22 @@ class ILogSink {
     (void)bytes;
     return true;
   }
+
+  // Shrink the open file to the number of bytes actually written, discarding any
+  // unwritten pre-allocated tail. Called by LogWriter::finish() after the footer
+  // so a cleanly-closed capture ends exactly at the footer with no padding (a
+  // power loss skips finish(), so that file keeps its pre-allocated tail and is
+  // recovered by the converter). Default: no-op (sinks that do not pre-allocate
+  // never grow a tail). Returns false only on a real truncate failure.
+  virtual bool truncate() { return true; }
+
+  // True if `path` already exists on the medium. Used before opening a new log
+  // file so a fresh capture never overwrites an older one (non-destructive
+  // naming). Default: false (a sink that cannot probe just uses the given name).
+  virtual bool exists(const char* path) {
+    (void)path;
+    return false;
+  }
 };
 
 }  // namespace hal

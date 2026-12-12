@@ -69,12 +69,22 @@ shown.
 | 2 | `selftest` | `sensors: highg:FAKE imu:FAKE baro:FAKE card=ok time_src=…` |
 | 3 | `status` | `state=IDLE … overruns=0 sensors: …` — note `card_free_KiB` |
 | 4 | `id BENCH-STRUCT` | `id=BENCH-STRUCT` (stamped into the file header + name) |
-| 5 | `arm` | `armed, file ADRLOG00.BIN` (index may differ; see note) |
+| 5 | `arm` | `armed, file BENCH-STRUCT_000000.BIN` (index may differ; see note) |
 | 6 | `mark` | `mark` — fires a manual trigger, flushes the pre-trigger window |
 | — | *wait ~15 s* | LED is the fast "logging" blink (see docs/led-patterns.md) |
 | 7 | `disarm` | `disarm` — closes the post-trigger window and the file |
-| 8 | `ls` | lists `ADRLOG00.BIN` with a non-zero size |
+| 8 | `ls` | lists `BENCH-STRUCT_000000.BIN` with a non-zero size |
 | 9 | `status` | `state=IDLE overruns=0` |
+
+**File name (see note):** captures are named `<id>_<index>.BIN` — `<id>` is the
+node id just set with `id` (here `BENCH-STRUCT`), sanitised and capped at 16
+chars, and `<index>` is a monotonic, EEPROM-persisted, 6-digit counter that is
+**never reused**. On a freshly formatted card the first capture is `_000000`;
+on a reused card the index continues from where the last run left off, so the
+number may differ — this is expected and non-destructive (the node opens with
+`O_CREAT|O_EXCL` and probes past any existing index, so it can never overwrite
+an older capture). If no `id` was set, the id falls back to the role name
+(e.g. `STRUCT_000000.BIN`).
 
 **Arm without a mark:** `arm` opens the file and retains pre-trigger history but
 does not stream to disk until a trigger (here, `mark`). To log a fixed window
@@ -97,7 +107,7 @@ overruns on the fitted card.**
 | 1 | `version` | `… role=TENSION` |
 | 2 | `id BENCH-TENSION` | `id=BENCH-TENSION` |
 | 3 | `status` | `state=IDLE overruns=0` — note `card_free_KiB` ≥ ~1500 |
-| 4 | `arm` | `armed, file ADRLOGxx.BIN` |
+| 4 | `arm` | `armed, file BENCH-TENSION_000000.BIN` (index may differ) |
 | 5 | `mark` | `mark` |
 | — | *wait 60 s* | leave it logging for a full minute |
 | 6 | `disarm` | `disarm` |
@@ -114,14 +124,14 @@ pre/post-trigger window — confirm the card has room at step 3.
 ## 5. Getting the capture off the node
 
 **Primary (recommended): copy from the SD card.** Power down, remove the card,
-copy `ADRLOGxx.BIN` to the host. This is the only way to move the binary
-losslessly and is how a real post-drop card is read.
+copy the capture file (`<id>_<index>.BIN`) to the host. This is the only way to
+move the binary losslessly and is how a real post-drop card is read.
 
 ```sh
-cp /path/to/sd/ADRLOG00.BIN ./run1.bin
+cp /path/to/sd/BENCH-STRUCT_000000.BIN ./run1.bin
 ```
 
-**Serial alternative:** `dump ADRLOG00.BIN` streams the file's **raw bytes** over
+**Serial alternative:** `dump BENCH-STRUCT_000000.BIN` streams the file's **raw bytes** over
 the console (it pauses sampling for the duration). This is for a scripted raw
 serial reader, **not** a text terminal — a terminal will mangle the binary. Only
 use it if you cannot pull the card, and capture with a raw byte logger.
@@ -203,7 +213,7 @@ SD card (make/model/size):  ____________________
 version OK ...........  [ ]
 selftest sensors=FAKE   [ ]
 id set ...............  ____________________
-arm -> file ..........  ADRLOG__.BIN
+arm -> file ..........  ______________________  (<id>_<index>.BIN)
 mark / 15 s / disarm .  [ ]
 status overruns ......  ______   (expect 0)
 adr2csv exit code ....  ______   (expect 0)

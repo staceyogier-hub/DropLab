@@ -9,7 +9,10 @@ capture plus a sidecar of the exact expected values, then checks that:
      bit-exact for values and exact to the microsecond for time;
   2. a file truncated before the footer is still readable (power-loss safety);
   3. a corrupted byte is detected (record-area CRC), and is fatal;
-  4. a timestamp gap is reported and is fatal unless --allow-gaps is given.
+  4. a timestamp gap is reported and is fatal unless --allow-gaps is given;
+  5. a pre-allocated tail left after a power loss (records then unwritten padding,
+     no footer) is recovered: the intact records are salvaged, the padding is
+     stopped at and reported (open question #10 / tail recovery).
 
 Standard library only. Run from anywhere:  python3 tools/test_roundtrip.py
 """
@@ -190,6 +193,40 @@ def main():
     rc2, _ = run_adr2csv(gap_path, os.path.join(workdir, "gap2.csv"),
                          allow_gaps=True)
     check(rc2 == 0, "--allow-gaps downgrades the gap to a warning")
+
+    # --- 5. pre-allocated tail after a power loss is recovered ----------------
+    # On real hardware the file is pre-allocated (preAllocate), so a power loss
+    # before finish()/truncate() leaves: records, then the unwritten extent
+    # (zeros on a freshly formatted card). The converter must salvage the intact
+    # records and stop at the padding, not read it as bogus records.
+    print("\n[5] pre-allocated tail (power loss) is recovered")
+    pad = b"\x00" * 600                          # unwritten pre-allocated extent
+    padloss_path = os.path.join(workdir, "padloss.bin")
+    with open(padloss_path, "wb") as f:
+        f.write(full[:-FOOTER_SIZE] + pad)       # no footer, then zero padding
+    pcsv = os.path.join(workdir, "padloss.csv")
+    rc, err = run_adr2csv(padloss_path, pcsv)
+    check(rc == 0, "adr2csv exits 0 on a padded power-loss file")
+    check("no valid footer" in err, "warns that the footer is missing")
+    check("pre-allocated tail" in err or "salvaged" in err,
+          "reports the padding was stopped at and records salvaged")
+    with open(pcsv, newline="") as f:
+        prows = list(csv.DictReader(f))
+    check(len(prows) == len(expected) * channels,
+          "all intact sample records salvaged, padding not read as records")
+
+    # Graceful degradation: even if truncate() never ran (footer present, THEN
+    # padding), the records before the footer are still salvaged.
+    padfoot_path = os.path.join(workdir, "padfoot.bin")
+    with open(padfoot_path, "wb") as f:
+        f.write(full + pad)                      # footer in the middle, then padding
+    fcsv = os.path.join(workdir, "padfoot.csv")
+    rc, err = run_adr2csv(padfoot_path, fcsv)
+    check(rc == 0, "adr2csv exits 0 when a footer is followed by padding")
+    with open(fcsv, newline="") as f:
+        frows = list(csv.DictReader(f))
+    check(len(frows) == len(expected) * channels,
+          "records salvaged up to the mid-file footer")
 
     print("\n%s" % ("ALL ROUND-TRIP CHECKS PASSED" if _fails == 0
                     else "%d CHECK(S) FAILED" % _fails))
