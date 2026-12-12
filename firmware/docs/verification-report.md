@@ -211,6 +211,23 @@ data exists to fill the larger window. **Not on hardware:** nothing has run on a
 Teensy; the +20 dBm PA path and the trigger's real-world noise immunity are
 bench items.
 
+### V10 — Post-reconciliation hardening (open questions #10, #12, roll-call)
+Three honesty/correctness defects in the capture lifecycle and the timebase /
+roll-call plumbing, each found while closing a remaining open question, each
+fixed with a test that fails without the fix (details in §2 items 7–9 and the §3
+V9-hash resolution notes). (1) **OQ#10** — non-destructive `<id>_<index>.BIN`
+naming + `finish()` truncate-to-footer + converter tail recovery, so captures can
+no longer overwrite each other or read back as corrupt (`test_log_naming`,
+`test_roundtrip.py` case 5). (2) **OQ#12 (host slice)** — the boot RTC anchor is
+gated on a real `hal::IRtc` reading, so an undisciplined clock reports honest
+"unknown" time instead of a fabricated ±1 s (`test_time_anchor`); the PPS ISR,
+DS3231 driver and `kBeaconRadioLatencyS` confirmation remain hardware/datasheet
+items. (3) **Roll-call identity** — a node answers only with a recognised roster
+id and otherwise stays silent, never masquerading as `PLT-FL` or colliding in
+slot 0 (`test_radio_safety`). **Result:** `make test` **149/149** across 23 Unity
+suites + the five integration checks, exit 0; all five production images build at
+`-Wall -Wextra` with zero warnings. **Not on hardware.**
+
 ---
 
 ## 2. Defects found during verification, their hardware effect, and the fix
@@ -289,6 +306,46 @@ surfaced. "Hardware effect" is what it would have done had it not been found.
    unchanged for all real values. All seven firmware images **and** the native
    host-test build now compile clean at `-Wall -Wextra` (verified this session:
    `pio run` and `pio test -e native` each report `0` on `grep -c warning:`).
+
+7. **Log file overwrite + unreadable captures** (found closing open question #10).
+   *Where:* captures were named `ADRLOG%02u.BIN` and opened `O_TRUNC`; the index
+   wrapped (mod 100), and `preAllocate()` leaves zero-padding after the footer.
+   *Hardware effect:* two faults. After 100 captures a fresh drop would silently
+   **overwrite an older capture** (Rule 4). And the converter read the pre-allocated
+   tail, mistook a clean capture for a power-loss file and failed on the padding —
+   so **every normal capture would have been reported corrupt** (masked on the host
+   because `MemoryLogSink` does not pre-allocate).
+   *Fix:* non-destructive `<id>_<index>.BIN` naming with a monotonic
+   EEPROM-persisted index + `O_CREAT|O_EXCL` + probe-past-existing
+   (`core/log_naming.h`); `LogWriter::finish()` truncates to the footer; and
+   `adr2csv.py` recovers a footer-less power-loss file by stopping at the unwritten
+   tail and salvaging the intact records. Host-tested by `test_log_naming` (10
+   cases) and `test_roundtrip.py` case 5. SdFat `truncate()` is source-confirmed,
+   not hardware-run.
+
+8. **Boot timebase anchor overstated time quality** (found closing open question
+   #12). *Where:* `src/main.cpp` and `src/syncmaster.cpp` called
+   `g_time.onRtc(tick, 0.0)` unconditionally at boot, with no real DS3231 read.
+   *Hardware effect:* `onRtc` adopts the RTC error bound (`kRtcErrorS`, ±1 s), so a
+   node with neither GNSS nor beacon would stamp its header `est_time_error_us =
+   1,000,000` — RTC-grade time — for a fabricated 1970 epoch, when the honest bound
+   is the "unknown" sentinel (1e9 s). An analyst could have trusted ±1 s to
+   correlate the drop with other instruments.
+   *Fix:* `anchorFromRtc()` (`core/time_anchor.h`) feeds `onRtc()` only on a valid
+   `hal::IRtc::readUtc()`; `NullRtc` fails until the DS3231 driver exists, so the
+   clock keeps its honest "unknown" bound. Host-tested by `test_time_anchor`.
+
+9. **Un-provisioned node masqueraded on the roll-call** (found closing the
+   `kNodeIndex` item, OQ#2/#9). *Where:* `src/main.cpp` used a `kNodeIndex=0`
+   placeholder for the 0xAE reply slot.
+   *Hardware effect:* a node with no SD `node_id` replied **as `PLT-FL`** (a false
+   "present" for that platform corner in the master's roll-call), and an unrostered
+   id was coerced into **slot 0**, colliding with `PLT-FL`'s real reply.
+   *Fix (owner decision 2026-12-12):* `rollCallReplyPlan()` (`core/radio_link.cpp`)
+   answers only with a recognised roster id; an un-provisioned/unrostered node stays
+   **silent** (still receives + logs; the master shows it non-answering). `kNodeIndex`
+   / `nodeRollCallId()` removed. Host-tested by `test_radio_safety`
+   (`test_rollcall_silent_*`, `test_rollcall_replies_in_assigned_slot_for_rostered_id`).
 
 ---
 
@@ -572,8 +629,8 @@ authority for each lives outside this repo.
 
 ## 7. Bottom line
 
-The firmware builds for every role with zero warnings, passes 130 host unit tests
-across 21 suites plus five host integration/round-trip/end-to-end/pin/self-test
+The firmware builds for every role with zero warnings, passes 149 host unit tests
+across 23 suites plus five host integration/round-trip/end-to-end/pin/self-test
 checks, and the test suite has been shown (by mutation testing) to actually catch
 the kinds of mistakes these subsystems could contain. Every defect found in the
 verification rounds has been fixed with a test that fails without the fix.
