@@ -49,6 +49,7 @@
 #include "core/log_writer.h"
 #include "core/node_state.h"
 #include "core/radio_link.h"
+#include "core/time_anchor.h"
 #include "core/timebase.h"
 #include "drivers/ads1220_load_adc.h"
 #include "drivers/battery_adc.h"
@@ -668,9 +669,14 @@ void setup() {
   // powered in/near the aircraft, where the master is RADIO OFF, stays silent.
   g_link.setTransmitInhibit(g_ps.tx_inhibit != 0);
 
-  // Placeholder timebase anchor (RTC fallback) until the GNSS PPS / Sync Master
-  // beacon drivers feed g_time.onPpsEdge() / onBeacon() to discipline it.
-  g_time.onRtc(g_clock.ticks(), 0.0);
+  // Timebase anchor (RTC fallback) until the GNSS PPS / Sync Master beacon
+  // drivers feed g_time.onPpsEdge() / onBeacon() to discipline it. anchorFromRtc
+  // feeds onRtc ONLY when the RTC returns a real reading; the DS3231 driver is
+  // not written yet (Rule 11), so NullRtc.readUtc() fails and the timebase keeps
+  // its honest "unknown" error bound rather than claiming RTC-grade time for a
+  // fabricated epoch. Swap NullRtc for the real driver (drivers/) when it lands.
+  NullRtc g_rtc;
+  anchorFromRtc(g_rtc, g_time, g_clock.ticks());
 
   // Bring up the card + sensors, load calibration, and tell the controller what
   // it has to work with.

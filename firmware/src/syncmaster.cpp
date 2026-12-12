@@ -37,6 +37,7 @@
 #include "core/control_packet.h"
 #include "core/master_app.h"
 #include "core/radio_link.h"
+#include "core/time_anchor.h"
 #include "core/timebase.h"
 #include "drivers/battery_adc.h"
 #include "drivers/rfm95_radio.h"
@@ -171,9 +172,13 @@ void setup() {
   Serial.begin(115200);
   Serial.println(F("ADIS Sync Master ready - type 'help'"));
 
-  // Placeholder timebase anchor (RTC fallback) until the GNSS PPS driver feeds
-  // g_time.onPpsEdge(tick, utc_second). No invented GNSS behaviour (Rule 11).
-  g_time.onRtc(g_clock.ticks(), 0.0);
+  // Timebase anchor (RTC fallback) until the GNSS PPS driver feeds
+  // g_time.onPpsEdge(tick, utc_second). anchorFromRtc feeds onRtc ONLY on a real
+  // RTC reading; the DS3231 driver is not written yet (Rule 11), so NullRtc
+  // fails and the timebase keeps its honest "unknown" error bound. No invented
+  // GNSS/RTC behaviour.
+  NullRtc g_rtc;
+  anchorFromRtc(g_rtc, g_time, g_clock.ticks());
 
   g_sink.begin();     // mount the SD card for the event log (EVENTS.TXT)
   // Single talker at reset: deselect the radio (the only SPI device on this

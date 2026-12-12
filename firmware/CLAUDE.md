@@ -152,10 +152,10 @@ native host build. (An earlier `int` clamp (commit `507fd57`) only silenced it w
 the `-O2` Teensy images; `pio test -e native` at `-O0` still flagged all three `snprintf`s.)
 Host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp. Verified
 this session: `pio run` + the two fake images report **0 warnings** (`grep -c warning:` over each
-build log) and `pio test -e native` is **0 warnings, 143/143 host tests passing**. The sampling path
+build log) and `pio test -e native` is **0 warnings, 146/146 host tests passing**. The sampling path
 and the timebase compile clean. The
 full test gate (`make test`) is
-**143/143 Unity host tests passing** across 22 suites (ring buffer, pre-trigger window, sample
+**146/146 Unity host tests passing** across 23 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
 trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-full latch**
@@ -170,7 +170,9 @@ behaviours** (`test_radio_safety`: single-bit-flip rejection, valid-CRC-wrong-ma
 disarm-while-logging, hears-nothing-keeps-logging, node-transmit-inhibit), **spectrum/EIRP/PSD +
 beacon-latency guard** (`test_spectrum`), **log file naming + finish()-truncates-tail**
 (`test_log_naming`: `<id>_<index>.BIN`, sanitised/capped id, next-free-index probe, truncate-on-finish
-after the footer)) **plus the host
+after the footer), **timebase RTC-anchor honesty** (`test_time_anchor`: a failed/absent RTC leaves the
+timebase error "unknown" rather than claiming RTC-grade time for a fabricated epoch; a valid RTC
+reading adopts exactly `kRtcErrorS`)) **plus the host
 round-trip integration test**
 (`tools/test_roundtrip.py`: firmware-written file → `adr2csv.py` bit-exact for values and exact to
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
@@ -315,6 +317,7 @@ firmware/
       ring_buffer.h  pretrigger.h  scheduler.h  sample_record.h  sample_stats.h
       timebase.h  triggers.h  node_state.h  watchdog.h  calibration.h  ads1220.h
       console_parser.h  control_packet.h  radio_link.h  log_format.h  log_naming.h  log_writer.h
+      time_anchor.h    # boot RTC-anchor gate (OQ#12): onRtc only on a real reading; NullRtc till DS3231
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
     app/             # Teensy app headers: sampling/serial_console/power/node_watchdog
                      #   + fake_target_sensors.h + teensy_clock.h + interval_scheduler.h
@@ -328,7 +331,7 @@ firmware/
     drivers/         # Teensy HAL drivers: sd_log_sink.cpp (real, SdFat), battery_adc.cpp,
                      #   ads1220_load_adc.cpp (real, SPI), rfm95_radio.cpp (stub); other sensors TBD
   test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
-                     #   log_format/ log_writer_cardfull/ log_naming/ node_state/ watchdog/
+                     #   log_format/ log_writer_cardfull/ log_naming/ time_anchor/ node_state/ watchdog/
                      #   calibration/ console/ radio/ ads1220
   tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
                      #   make_capture.cpp (generator), make_waveform_capture.cpp (per-role
@@ -374,7 +377,9 @@ from the role flag.
   the data-format maths), and the
   versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger, time-state
   and write-latency records, truncated to the written length on `finish()`), the **log file naming**
-  helper (`core/log_naming.h`: non-destructive `<id>_<index>.BIN`, OQ#10) — plus the HAL interfaces +
+  helper (`core/log_naming.h`: non-destructive `<id>_<index>.BIN`, OQ#10), the **boot RTC-anchor gate**
+  (`core/time_anchor.h`: `anchorFromRtc` feeds `Timebase::onRtc()` only on a real `IRtc` reading, OQ#12)
+  — plus the HAL interfaces +
   fakes (`MemoryLogSink`). The host tools are
   real: `adr2csv.py` (binary → DropLab CSV, with power-loss tail recovery), `adr_report.py` (bench
   report), `make_capture.cpp` (generator using the real log code) and `test_roundtrip.py`. The
@@ -389,8 +394,11 @@ from the role flag.
   registers (vendor map — **UNVERIFIED**, not run on hardware this session); `drivers/battery_adc`
   reads the divider via `analogRead`; `drivers/ads1220_load_adc` configures and reads the ADS1220
   load links over SPI (register config from the datasheet, read back and compared in `begin()` —
-  **UNVERIFIED** until confirmed on hardware). The timebase anchor is still an RTC placeholder until
-  the GNSS PPS / beacon drivers feed it.
+  **UNVERIFIED** until confirmed on hardware). The boot timebase anchor now goes through
+  `core/time_anchor.h` (`anchorFromRtc` + `NullRtc`): it feeds `Timebase::onRtc()` only on a real
+  `hal::IRtc` reading, so with no DS3231 driver yet the clock stays honestly "unknown" rather than
+  claiming RTC-grade time — the beacon feed is wired, PPS and the DS3231 driver are still to come
+  (open question #12).
 - **Stubs / absent (no invented behaviour, Rule 11):** `drivers/rfm95_radio` is an IRadio **stub**
   (begin() returns false, ops no-op) — the control-link logic is wired but inert until the SX127x
   register init is written against the datasheet. The **TENSION** role now drives real ADS1220 load
@@ -414,8 +422,9 @@ from the role flag.
 > match is on paper only; no net has been continuity-checked on a physical board yet.
 
 - **LoRa control packet** (`core/control_packet.h`) is now **reconciled byte-for-byte** against the
-  restored reference `SyncMaster.ino` (Rule 10): magic `0xAD`, command, u16 sequence (LE), u64 epoch
-  (`memcpy` LE), CRC-16/CCITT-FALSE over bytes 0-11 (LE) = 14 bytes. Proven identical by a 5-vector
+  restored reference `SyncMaster.ino` (Rule 10): magic `0xAD`, command, u16 sequence (LE), f64 epoch
+  (8-byte IEEE-754 double, `memcpy` LE — master UTC seconds at transmit, sub-second),
+  CRC-16/CCITT-FALSE over bytes 0-11 (LE) = 14 bytes. Proven identical by a 5-vector
   (A/T/S/P/D) diff of `encode()` vs the reference `broadcast()` and pinned by `test_golden_vectors`;
   the reference is committed frozen in `reference/firmware/SyncMaster.ino` (see
   `reference/PROVENANCE.md`). Open question #2 is closed for the command packet. The **0xAE reply /
@@ -472,6 +481,17 @@ from the role flag.
   datasheet direction; UNVERIFIED on hardware.
 
 ### Sampling-path timing audit findings (carry forward)
+- **Boot timebase anchor overstated time quality — FIXED (OQ#12).** Both entry files used to call
+  `g_time.onRtc(g_clock.ticks(), 0.0)` unconditionally at boot. `onRtc` adopts the RTC error bound
+  (`config::kRtcErrorS`, ±1 s), so a node with neither GNSS nor a beacon would write a capture header
+  claiming `est_time_error_us = 1,000,000` — RTC-grade time — for a fabricated 1970 epoch, when the
+  honest pre-anchor bound is the "unknown" sentinel (1e9 s). On hardware an analyst could have trusted
+  that ±1 s to correlate the drop against other instruments. The anchor is now gated through
+  `anchorFromRtc()` (`core/time_anchor.h`): `Timebase::onRtc()` is fed **only** when
+  `hal::IRtc::readUtc()` returns a valid reading. With no DS3231 driver yet (Rule 11), `NullRtc` fails
+  the read, so the timebase keeps its honest "unknown" bound and the header truthfully records
+  undisciplined time. Host-tested by `test_time_anchor` (fails if the gate is removed). The beacon feed
+  (`onBeacon`, f64 UTC) is wired; PPS + the DS3231 driver remain open (OQ#12).
 - **Timebase model is read in the sampling ISR — now published lock-free.** `Timebase::toUtc()`
   runs in the sampling ISR (`app/sampling.cpp` `onSampleTick`) while the main loop (`onBeacon`/
   `onRtc`) and the future PPS ISR (`onPpsEdge`) rewrite the affine model. The model is now published
@@ -615,10 +635,18 @@ from the role flag.
 11. **Binary record format v1** — now specified in `docs/log-format.md` (512-byte header, fixed
     sample/trigger records, 48-byte footer, CRC-32). The field *set* is a reviewable design choice;
     confirm it matches what the DropLab analyser expects once the reference is restored.
-12. **Timebase plumbing** — the disciplined estimator + state machine is built and host-tested
-    (`core/timebase.h`); still open is the driver plumbing that feeds it: the PPS-edge capture ISR,
-    how the DS3231 is set, how the Sync Master beacon carries UTC, and confirming the fixed radio
-    latency constant (`kBeaconRadioLatencyS`).
+12. **Timebase plumbing — PARTIAL.** The disciplined estimator + state machine is built and
+    host-tested (`core/timebase.h`). The **beacon** feed is wired (node `Sync` handler →
+    `g_time.onBeacon(tick, p.epoch)`, carrying the master's f64 UTC + fixed airtime latency). The
+    **RTC-anchor honesty defect is fixed**: the boot path used to feed a fabricated `onRtc(tick, 0.0)`
+    unconditionally, making a no-GNSS/no-beacon capture claim RTC-grade time (±1 s) for a 1970 epoch;
+    it now goes through `anchorFromRtc()` (`core/time_anchor.h`), which feeds `onRtc()` only on a real
+    `IRtc::readUtc()` reading and uses `NullRtc` (read fails) until the DS3231 driver exists, so the
+    timebase keeps its honest "unknown" bound (host-tested, `test_time_anchor`). **Still open
+    (hardware / datasheet-gated):** the PPS-edge capture ISR + the GNSS UTC-of-second it needs; the
+    DS3231 driver (how it is set and read); whether UNLOCKED should periodically re-read the RTC
+    (today's anchor is boot-only); and confirming the fixed radio-latency constant
+    (`kBeaconRadioLatencyS`, currently airtime only — the TX/RX processing delay is not yet folded in).
 
 ## Definition of done (each feature)
 Interfaces model the hardware; framework-free logic has host unit tests; `pio test -e native` is

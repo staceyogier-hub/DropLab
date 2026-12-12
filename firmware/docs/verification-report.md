@@ -364,13 +364,14 @@ Reproducible `.hex` of the five production images after the full V9 reconciliati
 (3.0 s/12.0 s windows, 2.5 g/5.0 kN + 50 ms debounce, 20 dBm, the roll-call rename
 to the reference scheme, **and** the added `TENSION` roll-call entry, count 12).
 All five differ from the V1–V8 build — the roster changes touch the Sync Master
-image too. The table was refreshed twice more after V9: once for the
-`master_app.cpp` host-build warning fix (Sync Master only), and once for the
-open-question-#10 log-naming / tail-recovery change below. The latter adds two
-virtual methods (`truncate()`, `exists()`) to `hal::ILogSink`, which changes the
-sink vtable in **every** image that instantiates a sink (all four `adr_*` link
-`SdLogSink` for the capture file; `syncmaster` links it for its SD event log), so
-all five hashes moved together. These are the current `.hex`.
+image too. The table was refreshed three more times after V9: once for the
+`master_app.cpp` host-build warning fix (Sync Master only), once for the
+open-question-#10 log-naming / tail-recovery change (all five — it adds two
+virtual methods, `truncate()`/`exists()`, to `hal::ILogSink`, changing the sink
+vtable in every image that instantiates a sink), and once for the
+open-question-#12 RTC-anchor honesty fix below (all five — it changes the shared
+boot path in `src/main.cpp`, linked by all four `adr_*` images, and
+`src/syncmaster.cpp`). These are the current `.hex`.
 
 **OQ#10 — log file naming / rotation + tail recovery (resolved).** Captures are
 named `<id>_<index>.BIN` with a monotonic, EEPROM-persisted index and are opened
@@ -387,13 +388,36 @@ format the card before each drop (`docs/hardware-day.md`). SdFat-side truncate o
 real hardware is **not hardware-run**: `FsFile::truncate()` is source-confirmed to
 set the file size to the write position, but has not been exercised on a card.
 
+**OQ#12 — timebase RTC-anchor honesty (partial; the host-doable slice resolved).**
+The disciplined estimator + state machine (`core/timebase.h`) was already built
+and host-tested; the open part is the *driver plumbing* that feeds it. One honesty
+defect in that plumbing is now fixed. The boot path on both boards used to call
+`g_time.onRtc(tick, 0.0)` unconditionally — a fabricated absolute time with no
+real DS3231 read (that driver is unwritten, Rule 11). `Timebase::onRtc()` adopts
+the RTC error bound `config::kRtcErrorS` (±1 s), so a node with no GNSS and no
+beacon would stamp its capture header with `est_time_error_us = 1,000,000` —
+advertising RTC-grade time quality for a meaningless 1970 epoch, when the honest
+pre-anchor bound is the "unknown" sentinel (1e9 s). The anchor is now gated:
+`adis::anchorFromRtc()` (`core/time_anchor.h`) feeds `onRtc()` **only** when
+`hal::IRtc::readUtc()` returns a valid reading; until the DS3231 driver exists,
+`adis::NullRtc` fails the read, so the timebase keeps its honest "unknown" bound
+and the header truthfully reports undisciplined time. Host-tested by
+`test_time_anchor` (a `NullRtc` must leave the error "unknown", a valid fake RTC
+adopts exactly `kRtcErrorS`). **Still open (hardware / datasheet-gated):** the
+PPS-edge capture ISR and the GNSS UTC-of-second it needs; how the DS3231 is set
+and read (its driver); whether the node should periodically re-read the RTC in
+UNLOCKED (today's anchor is boot-only); and confirming the fixed radio-latency
+constant `kBeaconRadioLatencyS` (airtime only — the TX/RX processing delay is not
+yet folded in). The beacon feed itself (`onBeacon`, node `Sync` handler) is wired
+and carries the master's f64 UTC.
+
 | Env | SHA-256 of `firmware.hex` |
 |-----|---------------------------|
-| adr_struct | `b19179c0ab8f255c8fd1d8407dfc10bc7a2d22219268bbe78b3dc8fdea557601` |
-| adr_canopy | `f060518ee76116320cb82921121600d0de515bca6935d142f8c5bbb5d3ffa5e7` |
-| adr_extract | `6130244da8268df1dfe2c940f0699c1c330ff28b24932563cdf4ec71d9c2f21f` |
-| adr_tension | `46714e8874585920e60cf4861467b5027e28b7111c992a17890e9aae8420b18e` |
-| syncmaster | `7fa7dd17d5e6dd6e2b753a309260b3801b02f776149fa8c5248a771b9dd3865e` |
+| adr_struct | `18b2df855b183ffb97fc242218572683ef957cf7b4e7741b02836054327c1033` |
+| adr_canopy | `166bacce0769e46d595c35c7805ae2d3cf9468a0d0884b657a846d8685ff823d` |
+| adr_extract | `9b5dbaeba3cc61eddc1aab845d93c161a250916ceb0d3a922ec54cca67477671` |
+| adr_tension | `15a8ac46ef3e31fd9dd8b5cad2e4376879d0e300c19707bc3b5ebe9dd08b6d7a` |
+| syncmaster | `daa4aa50ccf26629fd3b0f53e5320fc2684ee4dcdb16e29fbdb31542f9a173dd` |
 
 ---
 
