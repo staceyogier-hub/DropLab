@@ -6,7 +6,9 @@ Builds tools/make_capture.cpp against the real firmware log code
 capture plus a sidecar of the exact expected values, then checks that:
 
   1. a file written by the firmware code round-trips through adr2csv.py
-     bit-exact for values and exact to the microsecond for time;
+     bit-exact for values and exact to the microsecond for time (Rev B: the
+     per-channel LoadSample records are logged aligned, so adr2csv's one-grid
+     resample is an identity and the values survive unchanged);
   2. a file truncated before the footer is still readable (power-loss safety);
   3. a corrupted byte is detected (record-area CRC), and is fatal;
   4. a timestamp gap is reported and is fatal unless --allow-gaps is given;
@@ -31,8 +33,9 @@ GEN_SRC = os.path.join(ROOT, "tools", "make_capture.cpp")
 HEADER_SIZE = 512
 FOOTER_SIZE = 48
 TIMESTATE_SIZE = 24               # one leading time-state record (Rule 6)
-SAMPLE_SIZE = 12 + 4 * 5          # 5-channel TENSION capture
-REC_START = HEADER_SIZE + TIMESTATE_SIZE  # first sample record offset
+CHANNELS = 5                      # 5-channel TENSION capture
+LOADSAMPLE_SIZE = 16              # Rev B: one LoadSample record per channel/frame
+REC_START = HEADER_SIZE + TIMESTATE_SIZE  # first LoadSample record offset
 CHANNEL_NAMES = ["SLING-L1", "SLING-L2", "SLING-L3", "SLING-L4", "SLING-APEX"]
 
 _fails = 0
@@ -180,10 +183,13 @@ def main():
     # --- 4. a timestamp gap is reported and gated by --allow-gaps -------------
     print("\n[4] a timestamp gap is reported (and --allow-gaps accepts it)")
     # Start from the footer-less file (so CRC does not pre-empt gap detection)
-    # and drop one early sample to open a 2x spacing gap.
+    # and drop CHANNEL 0 of an early frame to open a 2x spacing gap. adr2csv judges
+    # gaps on the reference channel (channel 0), so the deleted record must be a
+    # channel-0 record: records are frame-major, so frame 10 channel 0 is index
+    # 10*CHANNELS + 0.
     nofoot = bytearray(full[:-FOOTER_SIZE])
-    cut = REC_START + 10 * SAMPLE_SIZE          # sample index 10 (before trigger)
-    del nofoot[cut:cut + SAMPLE_SIZE]
+    cut = REC_START + (10 * CHANNELS + 0) * LOADSAMPLE_SIZE  # frame 10, channel 0
+    del nofoot[cut:cut + LOADSAMPLE_SIZE]
     gap_path = os.path.join(workdir, "gap.bin")
     with open(gap_path, "wb") as f:
         f.write(nofoot)

@@ -26,7 +26,10 @@
 //                   window happened to keep.
 //
 // Modes (argv[2]): normal | overrun | cardfull   (TENSION also: nocal to omit
-// the calibration file so the capture is marked uncalibrated).
+// the calibration file so the capture is marked uncalibrated; skew to run each
+// channel on a DISTINCT oscillator rate so the per-channel DRDY timestamps and
+// adr2csv's one-grid resample are exercised — Rev B: the five ADS1220s are NOT
+// clock-locked, each free-runs on its own internal oscillator).
 //
 // This is a host tool: it is NOT compiled into any firmware image.
 
@@ -101,6 +104,12 @@ float waveform(int ch, long i) {
 // sensor reads use the same waveform index.
 long g_current_i = 0;
 
+// Per-channel-index fractional rate offset (skew mode, 0 otherwise). Channel c
+// is modelled as running at rate/(1 + c*tol): its DRDY edge slips c*tol of a
+// period further behind the frame tick every sample, so over the capture its
+// measured rate differs from channel 0's. Rev B: independent oscillators.
+double g_skew_tol = 0.0;
+
 // --- fake sensors: each returns the waveform for the current sample index. ---
 struct FakeHighG : hal::IHighGAccel {
   bool begin() override { return true; }
@@ -136,6 +145,16 @@ struct FakeLoad : hal::ILoadAdc {
   bool read(std::uint8_t channel, float& kN) override {
     kN = waveform(channel, g_current_i);
     return true;
+  }
+  // Rev B: each channel's DRDY edge offset from the frame tick. 0 in normal mode
+  // (edges coincident -> adr2csv's one-grid resample is an identity, bit-exact);
+  // in skew mode channel c's edge is i*period*c*tol behind, so each channel ends
+  // up on its own measured rate (rate/(1 + c*tol)).
+  double edgeOffsetS(std::uint8_t channel) const override {
+    if (g_skew_tol == 0.0) return 0.0;
+    const double period_s = static_cast<double>(kPeriodUs) / 1e6;
+    return static_cast<double>(g_current_i) * period_s *
+           static_cast<double>(channel) * g_skew_tol;
   }
 };
 
@@ -178,7 +197,7 @@ class FileSink : public hal::ILogSink {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
-                 "usage: %s <out-prefix> [normal|overrun|cardfull|nocal]\n",
+                 "usage: %s <out-prefix> [normal|overrun|cardfull|nocal|skew]\n",
                  argv[0]);
     return 2;
   }
@@ -188,6 +207,16 @@ int main(int argc, char** argv) {
   const std::string truth_path = prefix + ".truth";
 
   const bool want_cal = kIsTension && (mode != "nocal");
+
+  // Skew mode (TENSION only): run each channel on its own oscillator rate so the
+  // per-channel timestamps diverge and adr2csv must resample onto one grid.
+  if (mode == "skew") {
+    if (!kIsTension) {
+      std::fprintf(stderr, "skew mode is TENSION-only\n");
+      return 2;
+    }
+    g_skew_tol = 0.01;  // 1 %/channel-index: ch0=2000, ch4~1923 Hz (clearly split)
+  }
 
   // Card-full budget: enough for the header + a few hundred records, then full.
   std::uint64_t budget = 0;
@@ -264,6 +293,10 @@ int main(int argc, char** argv) {
          c < config::kLoadChannels && c < logfmt::kMaxChannels; ++c) {
       h.cal_zero[c] = cal.channel(static_cast<std::uint8_t>(c)).zero_count;
       h.cal_scale[c] = cal.channel(static_cast<std::uint8_t>(c)).kN_per_count;
+      // Per-channel MEASURED rate seen so far (Rev B). Mirrors main.cpp: the
+      // ADS1220s free-run from begin(), so a warm-up before arm populates the
+      // meter and the header carries the device's real measured rate.
+      h.channel_rate_hz[c] = sampler.channelRateHz(c);
     }
     h.calibration_in_use = cal.calibrated(config::kLoadChannels);
 #else
@@ -347,12 +380,28 @@ int main(int argc, char** argv) {
   };
 
   apply(ctrl.configComplete(false));  // Config -> Idle
-  apply(ctrl.arm());                  // Idle -> Armed (opens the file)
+
+  // Rev B TENSION: the ADS1220s free-run from begin(), so the firmware measures
+  // each channel's real rate BEFORE it arms (main.cpp starts the scheduler in
+  // setup()). Mirror that here with a short pre-arm warm-up so the header built
+  // at arm carries a genuine measured rate, not 0. Motion roles have no such
+  // meter, so they arm immediately (unchanged behaviour).
+  const long kArmIndex = kIsTension ? static_cast<long>(0.1 * kRate) : 0;
+  bool armed_yet = false;
+  if (!kIsTension) {
+    apply(ctrl.arm());  // Idle -> Armed (opens the file)
+    armed_yet = true;
+  }
 
   // Feed the waveform through the real sampling path.
   for (long i = 0; i < kNumSamples; ++i) {
     g_current_i = i;
     sampler.onSampleTick(static_cast<std::uint64_t>(i * kPeriodUs));
+
+    if (!armed_yet && i >= kArmIndex) {
+      apply(ctrl.arm());  // header now carries the warmed-up per-channel rate
+      armed_yet = true;
+    }
 
     if (mode == "overrun" && i == kStepIndex + 5 && ctrl.state() == NodeState::Logging) {
       // Model the drain task stalled longer than the ring can absorb: push a
@@ -370,7 +419,7 @@ int main(int argc, char** argv) {
     }
 
     pump();
-    if (ctrl.state() == NodeState::Idle && !writer.open()) break;
+    if (armed_yet && ctrl.state() == NodeState::Idle && !writer.open()) break;
     if (stopped_card_full) break;
   }
 
@@ -412,6 +461,18 @@ int main(int argc, char** argv) {
                    cal.channel(static_cast<std::uint8_t>(c)).zero_count,
                    cal.channel(static_cast<std::uint8_t>(c)).kN_per_count);
   }
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  // Per-channel oscillator model + the full-capture measured rate. The checker
+  // uses these to verify adr2csv reports distinct per-channel rates (skew) or a
+  // single shared rate (normal), and that the one-grid resample is identity when
+  // the channels are aligned. tol is the modelled rate/(1 + c*tol) spread.
+  std::fprintf(tf, "SKEW %.6f\n", g_skew_tol);
+  for (std::uint16_t c = 0; c < config::kLoadChannels; ++c)
+    std::fprintf(tf, "RATE %u %.6f %.6f\n", static_cast<unsigned>(c),
+                 static_cast<double>(config::kSampleRateHz) /
+                     (1.0 + static_cast<double>(c) * g_skew_tol),
+                 static_cast<double>(sampler.channelRateHz(c)));
+#endif
   // Ground truth for every sample index on the nominal timeline.
   for (long i = 0; i < kNumSamples; ++i) {
     std::fprintf(tf, "S %ld %lld", i,

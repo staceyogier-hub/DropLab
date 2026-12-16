@@ -66,7 +66,7 @@ makes pre-allocation tidy. `kHeaderSize = 512`.
 | 16  | 4  | u32 | row_rate_hz | nominal sample rate (Hz) |
 | 20  | 1  | u8  | time_source | `Timebase::State` at capture start (Unlocked 0, Beacon 1, Gnss 2, Holdover 3) |
 | 21  | 1  | u8  | flags | bit 0 = calibration-in-use; others reserved 0 |
-| 22  | 2  | u16 | sample_record_size | `12 + 4*channel_count` |
+| 22  | 2  | u16 | sample_record_size | motion roles: `12 + 4*channel_count`; **TENSION (Rev B): `16`** (the per-channel LoadSample record, type 5) |
 | 24  | 2  | u16 | trigger_record_size | `16` |
 | 26  | 6  | —   | reserved | zero |
 | 32  | 8  | i64 | start_utc_us | capture start, UTC microseconds (Rule 6 timebase) |
@@ -76,7 +76,8 @@ makes pre-allocation tidy. `kHeaderSize = 512`.
 | 80  | 192| char[16]×12 | channel_names | one 16-byte name per channel, up to `kMaxChannels = 12` |
 | 272 | 48 | i32×12 | cal_zero | per-channel zero count (raw ADC count at zero load); 0 for uncalibrated / non-load channels |
 | 320 | 48 | f32×12 | cal_scale | per-channel scale `kN_per_count`; `kN = (raw-zero)*scale`; 0 ⇒ channel not calibrated |
-| 368 | 140| —   | reserved | zero |
+| 368 | 48 | f32×12 | channel_rate_hz | per-channel **measured** sample rate (Hz); **TENSION (Rev B)** only — each ADS1220 runs on its own oscillator, so this is the rate the node measured per channel; 0 for motion roles / unmeasured |
+| 416 | 92 | —   | reserved | zero |
 | 508 | 4  | u32 | header_crc32 | CRC-32 over header bytes `[0, 508)` |
 
 `time_source` and `est_time_error_us` record which clock disciplined the timebase
@@ -110,6 +111,32 @@ roles carry no per-channel load calibration, so their `cal_zero`/`cal_scale`
 stay zero and the flag stays clear. `tools/adr2csv.py` prints the zero, scale,
 channel and calibration id, or a clear `UNCALIBRATED` line.
 
+### Per-channel sample rate (Rev B TENSION)
+
+Rev B wires every ADS1220 CLK pin to ground (R26 = 0 Ω), so each load channel
+runs on its **own internal oscillator** (~±2 %) — there is **no shared sample
+clock**. Each channel is therefore read and timestamped on **its own DRDY edge**,
+and the channels drift relative to one another over a capture. Two consequences
+for the format:
+
+- the node logs one **LoadSample** record **per channel** (type 5, below), each
+  carrying that channel's own `t_us`, instead of one multi-channel Sample row; and
+- `channel_rate_hz[i]` (header, offset 368) carries the **measured** rate the node
+  observed on channel `i` (the ADS1220s free-run from power-up, so the node has a
+  real per-channel rate by the time it arms). This replaces the Rev A once-a-second
+  "channels out of step" cross-check: there is no common clock to be out of step
+  with, so the honest artefact is each channel's measured rate, written to the
+  header and recomputed by `tools/adr2csv.py` from the logged timestamps.
+
+`tools/adr2csv.py` groups the LoadSample stream by channel and **resamples all
+channels onto one uniform time grid** (the downstream DropLab filters assume
+uniform sampling), reporting each channel's measured rate and the grid used. When
+the channels happen to be aligned (a bench capture with coincident edges) the grid
+coincides with the samples and the resample is an identity (values unchanged).
+
+> **UNVERIFIED (Rule 11).** The per-channel DRDY-edge timestamp capture and the
+> measured rates have not been exercised on real ADS1220 hardware.
+
 ---
 
 ## Records
@@ -117,10 +144,15 @@ channel and calibration id, or a clear `UNCALIBRATED` line.
 The record area is a sequence of records. The **first byte of every record is its
 type**, so a reader identifies a record and its length without any other state:
 
-- type `1` = sample → `sample_record_size` bytes (from the header)
+- type `1` = sample → `sample_record_size` bytes (motion roles; one row, all channels)
 - type `2` = trigger → `trigger_record_size` bytes (= 16)
 - type `3` = time-state → 24 bytes
 - type `4` = write-latency → 16 bytes (diagnostic; not emitted as CSV)
+- type `5` = load-sample → 16 bytes (**TENSION (Rev B)**: one per channel, own timestamp)
+
+A capture uses **either** type-1 sample records (motion roles) **or** type-5
+load-sample records (TENSION) for its load/motion data, never both; `role` and
+`sample_record_size` in the header say which.
 
 ### Sample record — `12 + 4*channel_count` bytes
 
@@ -131,6 +163,22 @@ type**, so a reader identifies a record and its length without any other state:
 | 2 | 2 | u16 | seq | per-node sample sequence (wraps at 2^16) |
 | 4 | 8 | i64 | t_us | sample time, UTC microseconds |
 | 12| 4×C | f32[C] | channels | `channel_count` little-endian float32 values |
+
+### Load-sample record — 16 bytes (TENSION, Rev B)
+
+One record **per channel per frame**. Because the ADS1220s run on independent
+oscillators (no shared clock), each channel carries its **own** `t_us` (its DRDY
+edge), so a 5-channel node emits five of these per acquisition frame. Each is
+counted in `sample_count`. `tools/adr2csv.py` groups these by channel and
+resamples them onto one uniform grid (see *Per-channel sample rate* above).
+
+| Offset | Size | Type | Field | Notes |
+|-------:|-----:|------|-------|-------|
+| 0 | 1 | u8  | type | `5` |
+| 1 | 1 | u8  | channel | 0-based load channel index (maps to `channel_names[channel]`) |
+| 2 | 2 | u16 | seq | acquisition-frame sequence (wraps at 2^16) |
+| 4 | 8 | i64 | t_us | this channel's DRDY-edge time, UTC microseconds |
+| 12| 4 | f32 | kN | the channel's load reading (kN if calibrated — see provenance) |
 
 ### Trigger record — 16 bytes
 
@@ -222,10 +270,14 @@ Check value: `CRC32("123456789") = 0xCBF43926`.
 - Verifies the header CRC; a bad header is fatal.
 - Walks records by type; emits the DropLab CSV schema
   `node_id,t_s,ax_g,ay_g,az_g,roll_deg,pitch_deg,yaw_deg,alt_m,vz_mps,tension_kN`.
-  A TENSION file produces **one row per channel** (Rule 5); a motion file
-  produces one row per sample. Trigger and time-state records are reported on
-  stderr, not emitted as CSV rows. Write-latency records are skipped (their
-  worst value is summarised on stderr; `tools/adr_report.py` histograms them).
+  A **TENSION** file (type-5 LoadSample records) is grouped by channel and
+  **resampled onto one uniform time grid** — one row per channel per grid time
+  (Rule 5) — because the channels run on independent oscillators; the converter
+  reports each channel's measured rate and the grid used. A **motion** file
+  (type-1 Sample records) produces one row per sample. Trigger and time-state
+  records are reported on stderr, not emitted as CSV rows. Write-latency records
+  are skipped (their worst value is summarised on stderr; `tools/adr_report.py`
+  histograms them).
 - If a footer is present, verifies `record_area_crc32`; a mismatch is **fatal**
   (a corrupted byte is detected).
 - Reports the footer `overrun_count` and any **timestamp gaps** (sample spacing
@@ -235,7 +287,7 @@ Check value: `CRC32("123456789") = 0xCBF43926`.
 - Copes with a **missing footer**: it processes the intact records and warns that
   integrity (CRC) and overruns could not be checked.
 - Recovers a **pre-allocated tail** (power loss, no footer): record types are
-  `1..4`, so in recovery mode the converter stops at the first non-record byte
+  `1..5`, so in recovery mode the converter stops at the first non-record byte
   (the unwritten extent — zeros on a freshly formatted card) and salvages the
   records before it, reporting the ignored tail. See naming/recovery below.
 

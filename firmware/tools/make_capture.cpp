@@ -11,6 +11,13 @@
 // to be exactly representable in binary32 so the demo CSV is clean AND the
 // round-trip is bit-exact.
 //
+// Rev B: a TENSION node logs one LoadSample record PER CHANNEL per frame, each
+// with its own DRDY-edge timestamp (the five ADS1220s run on independent
+// oscillators, no shared clock). This generator writes the channels ALIGNED (one
+// shared frame timestamp), which is the degenerate case of independent clocks:
+// adr2csv's one-grid resample is then an identity, so the capture stays bit-exact
+// through the round-trip.
+//
 // It also writes a sidecar file of the exact expected values (t_us + raw float32
 // per channel) so the Python test can compare bit-exact without trusting this
 // program's own text formatting.
@@ -114,10 +121,15 @@ int main(int argc, char** argv) {
   h.calibration_in_use = true;
   h.start_utc_us = kStartUs;
   h.est_time_error_us = 25;                  // 25 us, as a GNSS-PPS node might log
+  // Rev B: per-channel LoadSample records (16 bytes), and the per-channel measured
+  // rate in the header. These channels are logged aligned at the nominal rate.
+  h.sample_rec_size = adis::logfmt::kLoadSampleRecordSize;
   std::strncpy(h.node_id, "TENSION-01", adis::logfmt::kNameLen);
   std::strncpy(h.calibration_id, "CAL-DEMO", adis::logfmt::kNameLen);
-  for (int c = 0; c < kChannels; ++c)
+  for (int c = 0; c < kChannels; ++c) {
     std::strncpy(h.channel_names[c], kNames[c], adis::logfmt::kNameLen);
+    h.channel_rate_hz[c] = static_cast<float>(kRateHz);
+  }
 
   if (!writer.begin(h)) {
     std::fprintf(stderr, "writer.begin failed\n");
@@ -150,9 +162,12 @@ int main(int argc, char** argv) {
                           0.0f);
     }
 
-    writer.writeSample(t_us, ch, kChannels,
-                       static_cast<std::uint16_t>(i & 0xFFFF),
-                       0x1F /*all 5 channels valid*/);
+    // Rev B: one LoadSample record per channel, each carrying its own DRDY-edge
+    // timestamp. Here the channels are aligned, so every channel of a frame shares
+    // t_us (the degenerate independent-clock case -> adr2csv resample is identity).
+    for (int c = 0; c < kChannels; ++c)
+      writer.writeLoadSample(t_us, static_cast<std::uint8_t>(c),
+                             static_cast<std::uint16_t>(i & 0xFFFF), ch[c]);
 
     putI64(exp, t_us);
     for (int c = 0; c < kChannels; ++c) putF32(exp, ch[c]);

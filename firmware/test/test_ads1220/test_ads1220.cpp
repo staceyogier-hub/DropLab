@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+#include "board_pins.h"
+#include "config.h"
 #include "core/ads1220.h"
 
 using namespace adis::ads1220;
@@ -76,11 +78,30 @@ void test_data_format_maths() {
   TEST_ASSERT_TRUE(countsToVolts(-100, vref, gain) < 0.0);
 }
 
+void test_default_build_leaves_clock_pin_undriven() {
+  // Rev B default: every ADS1220 runs on its own internal oscillator (CLK tied to
+  // ground, R26 = 0 Ohm), so NOTHING drives Teensy pin 33 (ADC_CLK_T). The driver
+  // only touches pin 33 inside startExternalClock(), which begin() calls solely
+  // `if (ext_clock_)`, and ext_clock_ defaults to config::kAds1220ExternalClock.
+  // This native build is the default build (ADIS_ADS1220_SHARED_CLOCK undefined),
+  // so the flag MUST be false here — proving the shipped firmware leaves pin 33
+  // spare. (The opt-in flip is checked by tools/test_ads1220_clock.py.)
+#if defined(ADIS_ADS1220_SHARED_CLOCK)
+  TEST_FAIL_MESSAGE("native gate must build the DEFAULT clock config "
+                    "(ADIS_ADS1220_SHARED_CLOCK must not be defined here)");
+#endif
+  TEST_ASSERT_FALSE(adis::config::kAds1220ExternalClock);
+  // The clock pin is pin 33 (named so the gate is unambiguous about which pin
+  // stays undriven by default).
+  TEST_ASSERT_EQUAL_UINT8(33, adis::pins::kLoadAdcClkOut);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_command_encoders_match_datasheet);
   RUN_TEST(test_register_values_match_our_configuration);
   RUN_TEST(test_raw_from_bytes_sign_extends);
   RUN_TEST(test_data_format_maths);
+  RUN_TEST(test_default_build_leaves_clock_pin_undriven);
   return UNITY_END();
 }

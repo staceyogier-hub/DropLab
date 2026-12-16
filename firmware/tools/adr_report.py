@@ -115,12 +115,20 @@ def report(path, out, duration=None, expect_samples=None):
     else:
         area = buf[adr2csv.HEADER_SIZE:]
 
-    samples, triggers, timestates, latencies, truncated = \
+    samples, triggers, timestates, latencies, loadsamples, truncated = \
         adr2csv.walk_records(area, header)
 
     rate = header["row_rate_hz"]
     channels = header["channel_count"]
     is_tension = header["role"] == adr2csv.ROLE_TENSION
+    if is_tension:
+        # Rev B: a TENSION node logs one LoadSample record PER CHANNEL per frame
+        # (the five ADS1220s run on independent oscillators). Use channel 0 as the
+        # reference frame stream for the record count and timestamp-gap analysis
+        # (adr2csv judges gaps on channel 0 too); each frame contributes `channels`
+        # records, so the CSV has channels x frames rows.
+        samples = [(t_us, seq, 0, (kN,))
+                   for (t_us, seq, ch, kN) in loadsamples if ch == 0]
     n = len(samples)
     csv_rows = n * channels if is_tension else n
 
@@ -283,7 +291,9 @@ def _build_capture(rate_hz, n_samples, channels, role, drop_at=None,
     struct.pack_into("<I", h, 16, rate_hz)       # row_rate_hz
     h[20] = 2                                     # time_source = gnss
     h[21] = 0                                     # flags
-    struct.pack_into("<H", h, 22, 12 + 4 * channels)  # sample_record_size
+    tension = (role == adr2csv.ROLE_TENSION)
+    rec_size = 16 if tension else 12 + 4 * channels  # LoadSample(16) vs Sample
+    struct.pack_into("<H", h, 22, rec_size)      # sample_record_size
     struct.pack_into("<H", h, 24, 16)            # trigger_record_size
     start_us = 1_000_000_000
     struct.pack_into("<q", h, 32, start_us)
@@ -310,14 +320,25 @@ def _build_capture(rate_hz, n_samples, channels, role, drop_at=None,
         t = start_us + i * period
         if drop_at is not None and i >= drop_at:
             t += period  # a one-sample hole from drop_at onward
-        rec = bytearray(12 + 4 * channels)
-        rec[0] = 1
-        rec[1] = 0
-        struct.pack_into("<H", rec, 2, i & 0xFFFF)
-        struct.pack_into("<q", rec, 4, t)
-        for c in range(channels):
-            struct.pack_into("<f", rec, 12 + c * 4, float(c) + 0.5)
-        area += rec
+        if tension:
+            # One LoadSample record per channel, all sharing this frame's t.
+            for c in range(channels):
+                rec = bytearray(16)
+                rec[0] = 5                       # REC_LOADSAMPLE
+                rec[1] = c                       # channel
+                struct.pack_into("<H", rec, 2, i & 0xFFFF)
+                struct.pack_into("<q", rec, 4, t)
+                struct.pack_into("<f", rec, 12, float(c) + 0.5)
+                area += rec
+        else:
+            rec = bytearray(12 + 4 * channels)
+            rec[0] = 1
+            rec[1] = 0
+            struct.pack_into("<H", rec, 2, i & 0xFFFF)
+            struct.pack_into("<q", rec, 4, t)
+            for c in range(channels):
+                struct.pack_into("<f", rec, 12 + c * 4, float(c) + 0.5)
+            area += rec
         last_t = t
         # Interleave a write-latency record roughly every rate samples.
         if latencies_us and (i % rate_hz) == (rate_hz - 1):
@@ -334,7 +355,9 @@ def _build_capture(rate_hz, n_samples, channels, role, drop_at=None,
         f = bytearray(48)
         f[0:4] = b"ADRF"
         struct.pack_into("<H", f, 4, 48)
-        struct.pack_into("<Q", f, 8, n_samples)
+        # The writer counts each record as a sample, so a TENSION capture's footer
+        # count is frames x channels (one LoadSample per channel per frame).
+        struct.pack_into("<Q", f, 8, n_samples * channels if tension else n_samples)
         struct.pack_into("<Q", f, 16, 0)          # overrun_count
         struct.pack_into("<Q", f, 24, 0)          # trigger_count
         struct.pack_into("<q", f, 32, last_t)

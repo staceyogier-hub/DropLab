@@ -24,6 +24,24 @@ at the repo root (which keeps its own `CLAUDE.md`).
 > `readHighG` are TODO stubs — so they are authority for the contract and tunables, not driver code.
 > Nothing hardware-specific is invented (Rule 11).
 
+> **Rev B reconciliation (12 Dec 2026).** The authoritative KiCad **ADR Rev B** design was issued and
+> the firmware/tests/docs reconciled to it. Three design facts changed: **(1) no shared ADS1220
+> clock** — the load breakout is the **Olimex BB-ADS1220** with CLK tied to ground, so every ADS1220
+> runs on its **own internal oscillator** (~±2 %); pin 33 is **spare** (the firmware never drives it
+> by default), each TENSION channel has its **own DRDY interrupt** (15/23/24/25/28) and its **own
+> timestamp**, the log carries a per-channel **`LoadSample`** record (type 5) + a per-channel measured
+> rate in the header (`channel_rate_hz[12]`), and `tools/adr2csv.py` **resamples** the channels onto
+> one uniform grid. The once-a-second "channels out of step" cross-check (`core/channel_sync.h`,
+> `test_channel_sync`) is **removed**, replaced by `core/channel_rate.h` + `test_channel_rate`.
+> **(2)** a re-issued Teensy pin map (`hardware/ADR_RevB_teensy_pinmap.csv`; pin numbers unchanged) is
+> gated by `tools/test_pins_revb.py`; Rev B brings out **CHG_STAT (pin 4)** and **DOCK_DET (pin 8)**,
+> both active-low (`core/dock_state.h` + `test_dock_state`: a docked node must not arm and inhibits
+> TX). **(3)** the IMU breakout is the **SparkFun ISM330DHCX** (its I2C jumpers must be opened for
+> SPI — see `docs/hardware-day.md`). The optional shared-clock path survives behind
+> `-D ADIS_ADS1220_SHARED_CLOCK` (inert by default; `tools/test_ads1220_clock.py` proves the default
+> build leaves pin 33 undriven). The full KiCad Rev B design-of-record (schematic, PCB, BOM, CPL,
+> enclosure) lives with the hardware project, not in this repo; only the pin map is mirrored here.
+
 ## Hard rules (do not violate)
 1. **No network code of any kind.** No Wi-Fi, Bluetooth, Ethernet, USB networking or cloud calls.
    The only radio is the 915 MHz LoRa link, used for **arm, trigger, sync and ping** packets.
@@ -64,8 +82,10 @@ at the repo root (which keeps its own `CLAUDE.md`).
 | NEO-M9N | GNSS + 1PPS | UART (`Serial1`) | RX 0 / TX 1 @ 38400, PPS pin 5 |
 | RFM95W | 915 MHz LoRa (control only) | **SPI1** (node) / **SPI** (Sync Master) | node: MOSI1 26 / SCK1 27 / MISO1 39; Sync Master: MOSI 11 / MISO 12 / SCK 13; both: CS 38 / INT 37 / RST 36 |
 | DS3231 | RTC (timebase fallback) | I2C (`Wire`) | SDA 18 / SCL 19 |
-| ADS1220 ×≤5 | load-link ADC | SPI mode 1 (bus **SPI**) | CS 14/16/17/20/21; ext CLK pin 33; ch0 DRDY 15 (fallback DRDY 15/23/24/25/28) |
+| ADS1220 ×≤5 | load-link ADC (Olimex BB-ADS1220) | SPI mode 1 (bus **SPI**) | CS 14/16/17/20/21; **per-channel DRDY 15/23/24/25/28** (internal osc, no shared clock; pin 33 spare, opt-in CLK behind `-D ADIS_ADS1220_SHARED_CLOCK`) |
 | LED | status | GPIO | pin 2 |
+| Charge status | BQ24074 CHG (Rev B) | GPIO (active-low) | pin 4 (`kChargeStatus`) |
+| Dock detect | dock/charge-present (Rev B) | GPIO (active-low) | pin 8 (`kDockDetect`) |
 | Battery sense | 2:1 divider, 1S2P 18650 | ADC | A8 / pin 22 |
 | SD card | binary log | SDIO | built-in socket (SdFat `SdioConfig(FIFO_SDIO)`) |
 
@@ -76,11 +96,12 @@ sampling interrupt once armed**; the **RFM95W moves to SPI1** (MOSI1 26 / SCK1 2
 `SPI1.setMISO(39)`; CS 38 / INT 37 / RST 36) and is touched **only from the main loop**. Drivers set
 the SPI mode per transaction. **The Sync Master is a different board:** it samples nothing, so its
 RFM95W sits on the **primary SPI** (MOSI 11 / MISO 12 / SCK 13) — see `pins::master` — not SPI1.
-Authoritative pin source is the KiCad connection lists in `hardware/` (`ADR_carrier_connections.csv`,
-`SyncMaster_connections.csv`); `include/board_pins.h` is cross-checked against them pin-by-pin by
-`tools/test_pins.py` (part of `make test`), so a drift fails the gate.
+Authoritative pin source: the Rev B Teensy pin map `hardware/ADR_RevB_teensy_pinmap.csv` (node), gated
+by `tools/test_pins_revb.py`, and the Sync Master KiCad list `hardware/SyncMaster_connections.csv`,
+gated by `tools/test_pins.py` (the Rev A `ADR_carrier_connections.csv` is retained for history);
+`include/board_pins.h` is cross-checked pin-by-pin and any drift fails `make test`.
 
-## Sampling architecture (open question #3, resolved)
+## Sampling architecture (open question #3, resolved; Rev B clocking)
 - **STRUCT (500 Hz):** the `IntervalTimer` tick drives the sample (unchanged).
 - **Force nodes (CANOPY / EXTRACT / TENSION):** the **ADS1220 DRDY falling edge is the sample clock** —
   the load channel is **timestamped and read inside the DRDY interrupt**, never on an IntervalTimer
@@ -88,23 +109,34 @@ Authoritative pin source is the KiCad connection lists in `hardware/` (`ADR_carr
   converter's true rate (nominally 2000 SPS ± oscillator tolerance); every row carries its **true
   timestamp**. `tools/adr2csv.py` resamples to a uniform grid and reports the **measured** rate,
   because the downstream filters assume uniform sampling.
-- **TENSION, 5 channels (preferred):** one **common external clock** on the ADS1220 CLK pins from
-  Teensy **pin 33** (FlexPWM, as near 4.096 MHz as the timer allows — **state the achieved frequency
-  and the resulting sample rate**). START/SYNC is issued to each device in turn and the **fixed skew
-  measured and reported**. **Channel-0 DRDY (pin 15) is the sample clock for all five**; all five are
-  read in that interrupt, and the total read time must leave **≥ 50 % of the period free**. At
-  start-up and once a second every device is checked to show data-ready when channel 0 does; if any
-  channel falls out of step the samples are **flagged** and a **fault** raised.
-- **TENSION fallback (`-D ADIS_ADS1220_INTERNAL_CLOCK`):** internal oscillators, a DRDY line per
-  device on pins **15 / 23 / 24 / 25 / 28**, each read and timestamped on its own edge.
+- **TENSION, up to 5 channels (Rev B default — independent oscillators):** there is **no shared clock**.
+  The Olimex BB-ADS1220 breakout ties CLK to ground, so **each ADS1220 free-runs on its own internal
+  oscillator** (~±2 %) and pin 33 is **spare** (never driven). Each channel has its **own DRDY
+  interrupt** (pins **15 / 23 / 24 / 25 / 28**) and is **read and timestamped on its own edge**; the
+  per-frame `TensionSample` carries a per-channel µs edge-offset, and the LOG writes one per-channel
+  **`LoadSample`** record (channel + its own absolute timestamp + kN). The node measures each
+  channel's rate (`core/channel_rate.h`) and writes it to the header (`channel_rate_hz[12]`);
+  `tools/adr2csv.py` groups per channel and **resamples onto one uniform grid** (aligned channels →
+  identity → bit-exact; skew → distinct per-channel rates). Each channel's read must leave **≥ 50 %
+  of the period free**. (The removed Rev A design used a common pin-33 clock + channel-0 DRDY + a
+  once-a-second out-of-step cross-check; `core/channel_sync.h`/`test_channel_sync` are deleted.)
+- **TENSION opt-in shared clock (`-D ADIS_ADS1220_SHARED_CLOCK`):** restores a common external clock on
+  pin 33 (FlexPWM, `kAds1220ExternalClock=true`). **OFF by default and inert**; it applies only to a
+  future breakout that exposes CLK, and whether the ADS1220 needs a register bit to accept an external
+  clock is still an open datasheet question (Rule 11). `tools/test_ads1220_clock.py` proves the default
+  build sets `kAds1220ExternalClock=false` and that `kLoadAdcClkOut` (pin 33) is referenced only inside
+  the driver's `startExternalClock()`.
+- **Dock / charge interlock (Rev B, `core/dock_state.h`):** `DOCK_DET` (pin 8) and `CHG_STAT` (pin 4)
+  are active-low. A **docked** node (DOCK_DET low) **must not arm** and **inhibits its transmitter**;
+  a ~2 Hz CHG_STAT flash is surfaced as a BQ24074 charger-timer fault. Host-tested by `test_dock_state`.
 - **Bus safety:** the sampling interrupt is highest priority; **no main-loop code touches SPI after
   arming** (a debug-build assertion catches any violation); pre-arm sensor configuration happens from
   the main loop with the sampling interrupt disabled. Radio I/O is on SPI1 in the main loop, so
   beacon/roll-call traffic cannot delay or drop a sample.
-- **UNVERIFIED:** the external-clock frequency range, CLK-pin availability on the Olimex BB-ADS1220,
-  and all pin choices (33, 23/24/25/28). Whether the ADS1220 needs a **register setting to accept an
-  external clock** is an **open datasheet question** — not guessed (Rule 11); the clock-source step is
-  isolated and inert until confirmed.
+- **UNVERIFIED:** the ADS1220 internal-oscillator frequency tolerance, the per-channel DRDY attach on
+  pins 15/23/24/25/28, and the ≥ 50 % period read budget — all host-modelled, not measured on hardware.
+  The opt-in shared-clock path (pin 33 availability, external-clock register bit) remains an open
+  datasheet question and is isolated/inert until confirmed.
 
 ## Node roles (one firmware image per role, chosen by a build flag)
 The role is selected by `-D ADIS_ROLE=ADIS_ROLE_*` per PlatformIO env — never by editing `config.h`.
@@ -126,11 +158,13 @@ Via the Makefile:
 - `make build-all` — build all five firmware images (`pio run`).
 - `make test` — the full host gate: Unity suites (`pio test -e native`), the adr2csv round-trip,
   the uniform-resample check, the **per-role end-to-end "what is sampled is what comes out" test**
-  (`tools/test_end_to_end.py`), the **pin-vs-CSV cross-check** (`make pins` → `tools/test_pins.py`),
-  and the bench-report self-test.
-- `make pins` — cross-check every `board_pins.h` constant against the `hardware/*.csv` connection
-  lists for both boards (derivation in `tools/pins_from_csv.py`, firmware values via
-  `tools/dump_pins.cpp`); any drift fails, naming the net.
+  (`tools/test_end_to_end.py`, incl. the TENSION skew case), the **pin gates** (`make pins`), and the
+  bench-report self-test.
+- `make pins` — the pin/clock gate: `tools/test_pins.py` (Rev A node + Sync Master vs the KiCad
+  lists), `tools/test_pins_revb.py` (`board_pins.h` vs the Rev B pin map
+  `hardware/ADR_RevB_teensy_pinmap.csv`, via `tools/dump_pins.cpp` board `node_revb`), and
+  `tools/test_ads1220_clock.py` (default build leaves spare pin 33 undriven; shared clock is opt-in);
+  any drift fails, naming the net.
 - `make size` — build and print flash/RAM usage per image.
 - `make clean` — remove build artefacts.
 
@@ -152,10 +186,10 @@ native host build. (An earlier `int` clamp (commit `507fd57`) only silenced it w
 the `-O2` Teensy images; `pio test -e native` at `-O0` still flagged all three `snprintf`s.)
 Host-tested by `test_display_satellite_count_is_bounded`, which fails without the clamp. Verified
 this session: `pio run` + the two fake images report **0 warnings** (`grep -c warning:` over each
-build log) and `pio test -e native` is **0 warnings, 149/149 host tests passing**. The sampling path
+build log) and `pio test -e native` is **0 warnings, 161/161 host tests passing**. The sampling path
 and the timebase compile clean. The
 full test gate (`make test`) is
-**149/149 Unity host tests passing** across 23 suites (ring buffer, pre-trigger window, sample
+**161/161 Unity host tests passing** across 24 suites (ring buffer, pre-trigger window, sample
 scheduler, disciplined timebase, **µs-counter-wrap survival** (`test_timebase_wrap`),
 **source-change continuity + lock-free model publish** (`test_timebase_discontinuity`),
 trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-full latch**
@@ -163,8 +197,11 @@ trigger engine incl. debounce, binary log format + CRC-32, **log-writer card-ful
 clean stop, and the latch is sticky), node
 state machine, watchdog stall-detector + restart-yields-two-files, calibration store, console
 parser, LoRa packet codec + link + roll-call/loss/inhibit/gating/airtime, **Sync Master app**
-(`test_syncmaster`), **radio-during-logging** (`test_radio_logging`), **5-channel data-ready
-cross-check** (`test_channel_sync`), ADS1220 command/register/decode helpers, **typed-hex golden
+(`test_syncmaster`), **radio-during-logging** (`test_radio_logging`), **per-channel measured sample
+rate** (`test_channel_rate`, Rev B — replaces the removed shared-clock `test_channel_sync`),
+**Rev B dock/charge interlock** (`test_dock_state`: a docked node must not arm + inhibits TX,
+active-low, BQ24074 charger-timer flash), ADS1220 command/register/decode helpers + **default build
+leaves spare clock pin 33 undriven**, **typed-hex golden
 vectors** (`test_golden_vectors`: arm/trigger/sync + reply, byte-for-byte), **radio safety
 behaviours** (`test_radio_safety`: single-bit-flip rejection, valid-CRC-wrong-magic, replayed-arm,
 disarm-while-logging, hears-nothing-keeps-logging, node-transmit-inhibit, and roll-call identity
@@ -180,16 +217,21 @@ round-trip integration test**
 the microsecond for time; truncated file still readable; corrupted byte detected as fatal; timestamp
 gap reported; **a pre-allocated power-loss tail recovered** — records salvaged, unwritten padding
 stopped at and reported, open question #10) **plus the uniform-resample / measured-rate test** (`tools/test_resample.py`: a ±2 %
-off-nominal converter produces gap-free rows that `adr2csv --resample` maps to a uniform grid and
-reports the measured rate — 2040 Hz fast, 1960 Hz slow) **plus the per-role end-to-end
+off-nominal **motion** (CANOPY) log produces gap-free rows that `adr2csv --resample` maps to a uniform
+grid and reports the measured rate — 2040 Hz fast, 1960 Hz slow; the TENSION path *always* resamples,
+covered by the end-to-end skew case below) **plus the per-role end-to-end
 "what is sampled is what comes out" test** (`tools/test_end_to_end.py`:
 `tools/make_waveform_capture.cpp`, built once per role, feeds known waveforms — ramp / 10 Hz sine /
 a step at t=2.000 s / descending-altitude ramp — through the REAL sampling → ring → pre-trigger →
 trigger → `LogWriter` path with fake sensors, then checks the converted CSV has the exact DropLab
 header, each channel in the right column/sign/units with imu/gyro correctly absent, blanks that are
-blank-not-zero, the step landing exactly at t=2.000000, one `node_id` per TENSION channel with a
-single shared `t_s`, a gap-free row count matching the real rate, calibration provenance travelling
-with the file, and the four fault paths behaving — overrun counted + written to the footer +
+blank-not-zero, the step landing exactly at t=2.000000, one `node_id` per TENSION channel (a
+per-channel **`LoadSample`** record resampled onto one grid — aligned channels share a single `t_s`),
+a gap-free row count matching the real rate, calibration provenance travelling with the file, **plus a
+Rev B TENSION skew case** (per-channel edge skew → five distinct measured rates (2000.0..1923.1 Hz),
+each written to the header `channel_rate_hz`, `adr2csv` reports every channel's rate and states it
+resampled onto one grid, and the trigger keeps its true time t=2.000000), and the four fault paths
+behaving — overrun counted + written to the footer +
 non-zero adr2csv exit, a footer-less power-cut still readable, a single corrupted byte fatal by the
 record-area CRC, and a full card stopping the capture cleanly with the file closed) **plus the
 bench-report self-test**
@@ -247,6 +289,9 @@ ADS1220 driver got the 500 µs RESET→WREG delay, the pin-33 FlexPWM external-c
 clock-source step pending the datasheet question. `tools/adr2csv.py` gained opt-in `--resample` to a
 uniform grid + a measured-rate report (default behaviour unchanged, so the bit-exact round-trip still
 holds). All of the above is **host-tested but not hardware-run**; see the UNVERIFIED list.
+*(**Superseded by the Rev B reconciliation** — see below and the Rev B note at the top: the shared
+clock and the channel-0 cross-check were removed, `core/channel_sync.h` → `core/channel_rate.h`, and
+the pin-33 external-clock start now lives only behind `-D ADIS_ADS1220_SHARED_CLOCK`.)*
 
 **What the current session added (end-to-end sample→CSV verification + two honest fixes):** a per-role
 end-to-end proof that *what is sampled is what comes out*. `tools/make_waveform_capture.cpp` (built
@@ -275,35 +320,57 @@ scan finds no Wi-Fi/Ethernet/BLE/TCP/UDP/HTTP/USB-network code or headers anywhe
 lib is `greiman/SdFat` (SD) and the only radio is the LoRa control `IRadio`. Everything here is
 **host-tested, not hardware-run**.
 
+**What the current session added (Rev B hardware reconciliation, 12 Dec 2026):** reconciled the
+firmware, tests and docs to the authoritative KiCad **ADR Rev B** design (see the Rev B note at the
+top). The shared ADS1220 clock is **gone** — each device runs on its own internal oscillator, pin 33
+is spare, and the opt-in survives behind `-D ADIS_ADS1220_SHARED_CLOCK`. Each TENSION channel now has
+its own DRDY and timestamp: `TensionSample` carries per-channel µs edge offsets (sizeof 32 → **56 B**),
+the log writes one per-channel **`LoadSample`** record (type 5) and a per-channel **measured** rate in
+the header (`channel_rate_hz[12]` @ offset 368), and `tools/adr2csv.py` groups per channel and
+**resamples onto one uniform grid** (TENSION now always resamples; aligned → bit-exact). Removed
+`core/channel_sync.h` + `test_channel_sync`; added `core/channel_rate.h` + `test_channel_rate` (per-
+channel rate meter) and `core/dock_state.h` + `test_dock_state` (Rev B dock/charge interlock, pins
+CHG_STAT 4 / DOCK_DET 8, active-low — a docked node won't arm and inhibits TX, BQ24074 flash fault).
+New gates in `make pins`: `tools/test_pins_revb.py` (board_pins vs `hardware/ADR_RevB_teensy_pinmap.csv`
+via `dump_pins` board `node_revb`) and `tools/test_ads1220_clock.py` (default build leaves pin 33
+undriven; shared clock opt-in). `tools/make_waveform_capture.cpp` gained a TENSION `skew` mode and the
+generators (`make_capture.cpp`, `adr_report.py`) emit per-channel `LoadSample`; `test_end_to_end.py`,
+`test_roundtrip.py` and `test_resample.py` were updated (the last repurposed to a motion log).
+`docs/log-format.md`, `docs/hardware-day.md`, `docs/verification-report.md` and the five
+`docs/product/*` were reconciled. **Still host-tested, not hardware-run.**
+
 Measured timebase worst-cases (simulated 30 ppm fast, 0.003 ppm/s drifting crystal): locked error
 **8.1 µs** (≪ 100 µs target); after PPS loss the reported error bound stays above the true error for
 the full 10 min (true 574 µs vs reported 3728 µs at 600 s, minimum margin 2 µs); a single 10 ms-off
 pulse is rejected with the fit unchanged; and across UNLOCKED→BEACON→GNSS→HOLDOVER→re-lock the worst
 backward step is **0 µs** (time never goes backwards).
 
-Flash used is ~145–148 KB of the 8 MB part (code+data+headers; ~2 %). Teensy 4.1 RAM is two 512 KiB
+Flash used is ~150–153 KB of the 8 MB part (code+data+headers; ~2 %). Teensy 4.1 RAM is two 512 KiB
 banks: RAM1 (DTCM, stack + fast vars) and RAM2 (OCRAM, where the acquisition buffers are placed via
 `DMAMEM`). Two buffers live in RAM2 per sampling role: the small ISR→main **ring** (drain-slack only)
-and the rolling **pre-trigger history** window (`PRETRIGGER_S`). The figures below are from the
-fresh-clone `teensy_size` output at commit `507fd57` (see `docs/verification-report.md §3`); the
-**RAM1 free** column is `teensy_size`'s "free for local variables", which counts FASTRUN code copied
-into DTCM, so it is lower than earlier hand-figures.
+and the rolling **pre-trigger history** window (`PRETRIGGER_S`). The figures below are this session's
+`make size` (`teensy_size`) output on the Rev B reconciliation branch; the **RAM1 free** column is
+`teensy_size`'s "free for local variables", which counts FASTRUN code copied into DTCM, so it is lower
+than earlier hand-figures. **Rev B note:** `TensionSample` grew from 32 to **56 bytes** (per-channel
+edge offsets), so the tension role's buffers now match the motion roles' and its RAM2-free dropped
+from ~58 % to **28.2 %**.
 
 | Env | FLASH used | RAM2 used | RAM2 free | ring + pre-trigger (RAM2) | RAM1 free (stack) |
 |-----|-----------|-----------|-----------|---------------------------|-------------------|
-| adr_struct (500 Hz) | 148,476 | 103,520 | 420,768 (80.3%) | ring 126×56 + hist 1500×56 = 91,056 B | 350,208 (66.8%) |
-| adr_canopy (2000 Hz) | 148,476 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 350,208 (66.8%) |
-| adr_extract (2000 Hz) | 148,476 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 350,208 (66.8%) |
-| adr_tension (2000 Hz) | 151,548 | 220,512 | 303,776 (57.9%) | ring 501×32 + hist 6000×32 = 208,032 B | 350,144 (66.8%) |
+| adr_struct (500 Hz) | 150,524 | 103,520 | 420,768 (80.3%) | ring 126×56 + hist 1500×56 = 91,056 B | 350,144 (66.8%) |
+| adr_canopy (2000 Hz) | 150,524 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 350,112 (66.8%) |
+| adr_extract (2000 Hz) | 150,524 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 350,112 (66.8%) |
+| adr_tension (2000 Hz) | 152,572 | 376,544 | 147,744 (**28.2%**) | ring 501×56 + hist 6000×56 = 364,056 B | 349,952 (66.8%) |
 | syncmaster | 91,132 | 12,416 | 511,872 (97.6%) | none | 408,928 (78.0%) |
 
 **Pre-trigger sizing, 2000 Hz roles:** the history window is `rate × PRETRIGGER_S` = `2000 × 3.0` =
 6000 samples (reference value; raised from 2.0 s on 2026-12-11 to match the restored reference —
 see `reference/PROVENANCE.md`); the ring is `rate × 0.25 s` (≥64) for SD write-latency bursts only.
-The worst case (canopy/extract, 56-byte MotionSample) leaves **28.2 % of RAM2 free** (147,744 B) and
-~67 % of RAM1 free — just under the self-imposed 30 % guideline but ~147 KB in absolute terms, an
-accepted trade for the longer pre-event window. The tension role leaves 58 % of RAM2. `PRETRIGGER_S`
-and the ring seconds are tunables in `config.h`.
+All three 2000 Hz roles (canopy/extract, 56-byte MotionSample; and in Rev B the tension role too, now a
+56-byte `TensionSample`) leave **28.2 % of RAM2 free** (147,744 B) and ~67 % of RAM1 free — just under
+the self-imposed 30 % guideline but ~147 KB in absolute terms, an accepted trade for the longer
+pre-event window. (Before Rev B the 32-byte `TensionSample` left ~58 %; the per-channel edge offsets
+grew it to 56 B.) `PRETRIGGER_S` and the ring seconds are tunables in `config.h`.
 
 ## Folder layout
 ```
@@ -320,6 +387,8 @@ firmware/
       timebase.h  triggers.h  node_state.h  watchdog.h  calibration.h  ads1220.h
       console_parser.h  control_packet.h  radio_link.h  log_format.h  log_naming.h  log_writer.h
       time_anchor.h    # boot RTC-anchor gate (OQ#12): onRtc only on a real reading; NullRtc till DS3231
+      channel_rate.h   # Rev B: per-channel measured sample rate (independent ADS1220 oscillators)
+      dock_state.h     # Rev B: dock/charge interlock (CHG_STAT 4 / DOCK_DET 8, active-low)
     hal/             # pure-virtual device interfaces (Rule 9): clock/sensors/gnss/rtc/radio/io + hal.h
     app/             # Teensy app headers: sampling/serial_console/power/node_watchdog
                      #   + fake_target_sensors.h + teensy_clock.h + interval_scheduler.h
@@ -334,13 +403,15 @@ firmware/
                      #   ads1220_load_adc.cpp (real, SPI), rfm95_radio.cpp (stub); other sensors TBD
   test/              # Unity host suites: ring_buffer/ pretrigger/ scheduler/ timebase/ trigger/
                      #   log_format/ log_writer_cardfull/ log_naming/ time_anchor/ node_state/ watchdog/
-                     #   calibration/ console/ radio/ ads1220
-  tools/             # adr2csv.py (log -> DropLab CSV), adr_report.py (bench report),
-                     #   make_capture.cpp (generator), make_waveform_capture.cpp (per-role
-                     #   end-to-end generator, drives the REAL sampling path), test_roundtrip.py,
-                     #   test_resample.py, test_end_to_end.py,
-                     #   pins_from_csv.py + dump_pins.cpp + test_pins.py (pin/CSV cross-check)
-  hardware/          # authoritative KiCad connection lists (ADR_carrier / SyncMaster .csv)
+                     #   calibration/ console/ radio/ ads1220/ channel_rate/ dock_state/ syncmaster
+  tools/             # adr2csv.py (log -> DropLab CSV; TENSION per-channel resample), adr_report.py
+                     #   (bench report), make_capture.cpp (generator), make_waveform_capture.cpp
+                     #   (per-role end-to-end generator, drives the REAL sampling path; TENSION skew
+                     #   mode), test_roundtrip.py, test_resample.py, test_end_to_end.py,
+                     #   pins_from_csv.py + dump_pins.cpp + test_pins.py (Rev A node + SyncMaster),
+                     #   test_pins_revb.py (Rev B pin map) + test_ads1220_clock.py (pin 33 spare gate)
+  hardware/          # ADR_RevB_teensy_pinmap.csv (Rev B node, authoritative) +
+                     #   SyncMaster_connections.csv + ADR_carrier_connections.csv (Rev A, history)
   docs/              # log-format.md (binary log format v1), bench-procedure.md, led-patterns.md,
                      #   calibration-file.md (SD CALIB.TXT format: node_id + per-channel zero/scale,
                      #   counts->kN, per-role examples; authoritative spec for core/calibration.h),
@@ -349,7 +420,9 @@ firmware/
                      #   verification-report.md (what V1..V8 checked + results, defects+fixes, the
                      #   complete UNVERIFIED list with the bench check that closes each, binary hashes),
                      #   hardware-day.md (first power-up bench procedure, safest step first, per-role
-                     #   3.3 V current budget)
+                     #   3.3 V current budget),
+                     #   product/ (01 datasheet, 02 component pack, 03 market scan, 04 production &
+                     #   cost, 05 documentation requirements — reconciled to Rev B)
 ```
 `core/` is Arduino-free so it compiles and is tested on the host (native env builds only `src/core`).
 `app/` and `drivers/` are Teensy-only. The sample type and ring capacity are chosen at compile time
@@ -377,8 +450,9 @@ from the role flag.
   `core/control_packet.h` + `core/radio_link.h`: CRC-16 frame, sequence de-dup, roll-call), the
   **ADS1220 helpers** (`core/ads1220.h`: command encoders, register values, 24-bit sign-extension and
   the data-format maths), and the
-  versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger, time-state
-  and write-latency records, truncated to the written length on `finish()`), the **log file naming**
+  versioned binary **log format + streaming `LogWriter`** with CRC-32 (sample, trigger, time-state,
+  write-latency and — Rev B — per-channel load-sample records, truncated to the written length on
+  `finish()`), the **log file naming**
   helper (`core/log_naming.h`: non-destructive `<id>_<index>.BIN`, OQ#10), the **boot RTC-anchor gate**
   (`core/time_anchor.h`: `anchorFromRtc` feeds `Timebase::onRtc()` only on a real `IRtc` reading, OQ#12)
   — plus the HAL interfaces +
@@ -455,11 +529,12 @@ from the role flag.
   with a documented 2:1 divider, not a register-level ADC setup.
 - **ADS1220 load link** (`core/ads1220.h` + `drivers/ads1220_load_adc`): register values (Reg0 0x0E,
   Reg1 0xD4, Reg2 0x40, Reg3 0x00) are from the supplied TI SBAS501D detail and host-pinned, but not
-  yet read back on a real device. Reads are taken on the sample tick (continuous-conversion mode),
-  **not** gated on each device's DRDY edge; per-channel DRDY for CS 16/17/20/21 and SPI-bus
-  arbitration against the main-loop radio are open (see open questions #3/#7) and must be resolved
-  before flight. `begin()`'s read-back-and-compare means a missing device fails arming, not silent
-  zeros.
+  yet read back on a real device. **Rev B:** each device free-runs on its internal oscillator (no
+  shared clock) and carries its own DRDY (pins 15/23/24/25/28); the frame `TensionSample` holds a
+  per-channel µs edge offset and the log writes one `LoadSample` per channel per frame with its own
+  timestamp. The per-channel DRDY interrupt attach and SPI-bus arbitration against the main-loop radio
+  are host-modelled (open question #7) and must be measured before flight. `begin()`'s
+  read-back-and-compare means a missing device fails arming, not silent zeros.
 - **SD write-latency record** (type 4) and its `main.cpp` instrumentation are host-tested for
   format/CRC, but the latency *values* are only meaningful on real hardware (bench procedure).
 - **`kNodeIndex` placeholder — REMOVED.** A node's roll-call identity is now solely its SD
@@ -467,21 +542,29 @@ from the role flag.
   as `PLT-FL`) and `nodeRollCallId()` are gone. The reply decision is `rollCallReplyPlan()`
   (`core/radio_link.cpp`): answer only with a recognised roster id, else stay silent (owner decision
   2026-12-12). What remains UNVERIFIED is only that this has not been exercised on real radios.
-- `include/board_pins.h` is now **reconciled against the restored KiCad connection lists** in
-  `hardware/` (both boards), and `tools/test_pins.py` enforces it in `make test`. Every ADR-node and
-  Sync Master net matches the CSV (node SPI1 radio 26/27/39, Sync Master SPI radio 11/12/13, ext
-  clock pin 33, DRDY 15/23/24/25/28). These are now CSV-confirmed on paper; they remain **not
-  measured on a physical board** (no hardware this session). The Teensy-core pin tables confirm
-  26/27/39 are valid MOSI1/SCK1/MISO1 and that SPI1's default MISO1 is pin 1 (the GNSS TX), so the
-  node's `SPI1.setMISO(39)` is required.
-- **ADS1220 external common clock** (pin 33, FlexPWM, target ~4.096 MHz): the **achieved frequency and
-  resulting sample rate**, the **external-clock frequency range**, and **CLK-pin availability on the
-  Olimex BB-ADS1220** are UNVERIFIED. Whether the ADS1220 needs a **register setting to accept an
-  external clock** is an outstanding datasheet question — the clock-source step is isolated and inert
-  until confirmed (no invented register value, Rule 11).
-- **Force-node DRDY-driven sampling** and the **5-channel data-ready cross-check / out-of-step fault**
-  are host-modelled and host-tested (`core/channel_sync.h`), but the DRDY interrupt attach, the
-  START/SYNC skew, and the ≥ 50 % period read-budget have **not been measured on hardware**.
+- `include/board_pins.h` is now **reconciled against the Rev B Teensy pin map**
+  (`hardware/ADR_RevB_teensy_pinmap.csv`, node, via `tools/test_pins_revb.py`) and the Sync Master
+  KiCad list (`tools/test_pins.py`), both in `make test`. Every net matches (node SPI1 radio 26/27/39,
+  Sync Master SPI radio 11/12/13, **per-channel DRDY 15/23/24/25/28**, CHG_STAT 4, DOCK_DET 8; **pin 33
+  spare**). These are CSV/pin-map-confirmed on paper; they remain **not measured on a physical board**
+  (no hardware this session). The Teensy-core pin tables confirm 26/27/39 are valid MOSI1/SCK1/MISO1
+  and that SPI1's default MISO1 is pin 1 (the GNSS TX), so the node's `SPI1.setMISO(39)` is required.
+- **Per-channel ADS1220 internal-oscillator rate** (Rev B — no shared clock): each device free-runs on
+  its internal oscillator; the **internal-oscillator frequency tolerance** (nominal ~±2 %) and that the
+  **five channels differ as expected** are UNVERIFIED on hardware. **Pin 33 must read undriven** on the
+  default build (gated on-host by `tools/test_ads1220_clock.py`; confirm on a scope). The opt-in shared
+  clock (`-D ADIS_ADS1220_SHARED_CLOCK`, pin 33 FlexPWM ~4.096 MHz) is isolated and inert; its CLK-pin
+  availability and whether the ADS1220 needs a **register bit to accept an external clock** remain an
+  outstanding datasheet question (no invented register value, Rule 11).
+- **Per-channel DRDY-driven sampling + per-channel timestamps** (Rev B): the per-channel measured rate
+  is host-modelled and host-tested (`core/channel_rate.h`, `test_channel_rate`), but the five DRDY
+  interrupt attaches (pins 15/23/24/25/28), the edge-to-timestamp path, and the ≥ 50 % period
+  read-budget have **not been measured on hardware**. The Rev A shared-clock cross-check
+  (`core/channel_sync.h`) is removed.
+- **Rev B dock/charge interlock** (`core/dock_state.h`, pins CHG_STAT 4 / DOCK_DET 8, active-low): the
+  policy (a docked node must not arm + inhibits TX; BQ24074 ~2 Hz flash = charger-timer fault) is
+  host-tested (`test_dock_state`), but the pin polarity, pull-ups and BQ24074 behaviour are **not
+  measured on hardware**.
 - **ADS1220 RESET→WREG delay** of 500 µs (`delayMicroseconds(500)`) is added per the supplied
   datasheet direction; UNVERIFIED on hardware.
 
@@ -600,14 +683,17 @@ from the role flag.
    calibration `node_id` looked up in the fixed roster (`config::kExpectedNodeIds`) via
    `rollCallReplyPlan()`; the `kNodeIndex=0` placeholder is removed and an un-provisioned/unrostered
    node stays silent (owner decision 2026-12-12) instead of masquerading as `PLT-FL`.
-3. **ADS1220 multi-channel — RESOLVED** (see **Sampling architecture**): the DRDY falling edge is the
-   sample clock on force nodes (timestamp + read in the interrupt); the 5-channel TENSION node uses a
-   common external clock on pin 33 with channel-0 DRDY (pin 15) as the shared sample clock, an
-   internal-oscillator + per-device-DRDY fallback behind `ADIS_ADS1220_INTERNAL_CLOCK`,
-   read-all-in-one-interrupt with a ≥ 50 % period budget, and a per-second data-ready cross-check that
-   flags rows and raises a fault if a channel falls out of step. Pin choices and whether the ADS1220
-   needs a register setting to accept an external clock remain **UNVERIFIED** (datasheet question
-   outstanding — not guessed, Rule 11).
+3. **ADS1220 multi-channel — RESOLVED (Rev B)** (see **Sampling architecture**): the DRDY falling edge
+   is the sample clock on force nodes (timestamp + read in the interrupt). The 5-channel TENSION node
+   runs each ADS1220 on its **own internal oscillator** (no shared clock — the Olimex BB-ADS1220 ties
+   CLK to ground; pin 33 spare), with a **DRDY per device** on pins 15/23/24/25/28, each read and
+   timestamped on its own edge, and a ≥ 50 % period read budget. Each channel's **measured rate** goes
+   in the header and `adr2csv.py` resamples the channels onto one grid. A common external clock on pin
+   33 survives only as an opt-in (`-D ADIS_ADS1220_SHARED_CLOCK`, inert by default). The internal-osc
+   tolerance, the per-channel DRDY attach, and (for the opt-in) whether the ADS1220 needs a register
+   bit to accept an external clock remain **UNVERIFIED** (datasheet question outstanding — not guessed,
+   Rule 11). *(The Rev A shared-clock + channel-0 cross-check design, and `ADIS_ADS1220_INTERNAL_CLOCK`,
+   are gone.)*
 4. **GNSS velocity convention — RESOLVED.** The reference logs `vz = -vDown` (descent negative),
    matching the DropLab schema and this firmware. The host converter applies the same sign.
 5. **Attitude / vz — RESOLVED (host-side).** Decided 2026-12-11: roll/pitch/yaw **and** vz are

@@ -38,6 +38,21 @@ bool LogWriter::writeSample(std::int64_t t_us, const float* channels,
   return true;
 }
 
+bool LogWriter::writeLoadSample(std::int64_t t_us, std::uint8_t channel,
+                                std::uint16_t seq, float kN) {
+  if (!open_) return false;
+  std::uint8_t buf[logfmt::kLoadSampleRecordSize];
+  const std::size_t n =
+      logfmt::serialiseLoadSample(t_us, channel, seq, kN, buf, sizeof(buf));
+  if (n == 0 || !sink_.write(buf, n)) {
+    write_failed_ = true;
+    return false;
+  }
+  rec_crc_ = logfmt::crc32_update(rec_crc_, buf, n);
+  ++sample_count_;
+  return true;
+}
+
 bool LogWriter::writeTrigger(std::int64_t t_us, std::uint8_t source,
                              std::uint16_t seq, float value) {
   if (!open_) return false;

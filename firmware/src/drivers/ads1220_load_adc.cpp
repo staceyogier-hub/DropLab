@@ -34,16 +34,17 @@ Ads1220LoadAdc::Ads1220LoadAdc(const std::uint8_t* cs_pins, std::uint8_t n,
 
 bool Ads1220LoadAdc::begin() {
   SPI.begin();
-  // The common external clock must be present on CLK before the devices are
-  // reset/configured, so start it first (preferred 5-channel mode).
+  // Rev B DEFAULT: CLK is tied to ground (internal oscillator), so pin 33 is NOT
+  // driven and stays input/high-Z. Only the opt-in shared-clock build
+  // (ext_clock_ == true) starts the FlexPWM on pin 33, and it must be running
+  // before the devices are reset/configured.
   if (ext_clock_) startExternalClock();
   for (std::uint8_t i = 0; i < n_; ++i) {
     pinMode(cs_[i], OUTPUT);
     digitalWrite(cs_[i], HIGH);  // devices idle deselected
   }
-  pinMode(drdy0_, INPUT);  // channel-0 DRDY: the sample clock
-  // Per-device DRDY lines for the data-ready cross-check (and, in the internal-
-  // clock fallback, each device's own sample clock). UNVERIFIED wiring.
+  pinMode(drdy0_, INPUT);  // channel-0 DRDY
+  // One DRDY line per device (Rev B: each channel's own sample clock). UNVERIFIED.
   for (std::uint8_t i = 0; i < n_; ++i) pinMode(pins::kLoadAdcDrdy[i], INPUT);
   ready_ = true;
   for (std::uint8_t i = 0; i < n_; ++i) ready_ = configure(cs_[i]) && ready_;

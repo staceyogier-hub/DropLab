@@ -337,12 +337,83 @@ void test_truncated_file_still_readable() {
   TEST_ASSERT_EQUAL_INT64(1000000, rdI64(&bytes[s0 + 4]));
 }
 
+// Rev B: a TENSION channel's reading is one LoadSample record carrying its own
+// channel index + timestamp. Layout and LogWriter counting are pinned here.
+void test_loadsample_record_roundtrip() {
+  std::uint8_t buf[kLoadSampleRecordSize];
+  const std::size_t n = serialiseLoadSample(/*t_us=*/1234567LL, /*channel=*/3,
+                                             /*seq=*/42, /*kN=*/12.5f, buf,
+                                             sizeof(buf));
+  TEST_ASSERT_EQUAL_UINT32(kLoadSampleRecordSize, n);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<std::uint8_t>(RecordType::LoadSample), buf[0]);
+  TEST_ASSERT_EQUAL_UINT8(3, buf[1]);                 // channel
+  TEST_ASSERT_EQUAL_UINT16(42, rdU16(&buf[2]));       // seq
+  TEST_ASSERT_EQUAL_INT64(1234567LL, rdI64(&buf[4])); // its own timestamp
+  TEST_ASSERT_EQUAL_FLOAT(12.5f, rdF32(&buf[12]));    // kN
+  std::uint8_t tiny[kLoadSampleRecordSize - 1];
+  TEST_ASSERT_EQUAL_UINT32(0, serialiseLoadSample(1, 0, 0, 0.0f, tiny, sizeof(tiny)));
+}
+
+// A five-channel frame logs five LoadSample records, each with its channel's own
+// timestamp; each counts as one sample. (Models Rev B per-channel logging.)
+void test_loadsample_writer_counts_per_channel() {
+  sim::MemoryLogSink sink;
+  sink.begin();
+  LogWriter w(sink);
+  HeaderInfo h;
+  h.role = 4;
+  h.channel_count = 5;
+  h.row_rate_hz = 2000;
+  h.sample_rec_size = kLoadSampleRecordSize;  // TENSION uses LoadSample records
+  w.begin(h, 0);
+  // One frame: five channels at slightly different edge times (independent oscs).
+  const std::int64_t base = 1000000;
+  for (std::uint8_t c = 0; c < 5; ++c)
+    TEST_ASSERT_TRUE(w.writeLoadSample(base + 7 * c, c, 0, 1.0f + c));
+  w.finish(base, 0);
+  TEST_ASSERT_EQUAL_UINT64(5, w.sampleCount());  // five readings, five samples
+  // The header advertises the LoadSample record size.
+  HeaderInfo g;
+  bool crc_ok = false;
+  TEST_ASSERT_TRUE(parseHeader(sink.bytes.data(), sink.bytes.size(), g, crc_ok));
+  TEST_ASSERT_TRUE(crc_ok);
+  TEST_ASSERT_EQUAL_UINT16(kLoadSampleRecordSize, g.sample_rec_size);
+}
+
+// Per-channel measured rate rides in the header (offset 368) and round-trips; the
+// sample_rec_size override round-trips too.
+void test_header_channel_rate_roundtrip() {
+  HeaderInfo h;
+  h.role = 4;
+  h.channel_count = 5;
+  h.sample_rec_size = kLoadSampleRecordSize;
+  for (int c = 0; c < 5; ++c)
+    h.channel_rate_hz[c] = 2000.0f - 8.0f * static_cast<float>(c);  // distinct rates
+
+  std::uint8_t buf[kHeaderSize];
+  TEST_ASSERT_EQUAL_UINT32(kHeaderSize, serialiseHeader(h, buf, sizeof(buf)));
+  // Lands at offset 368 (just past cal_scale at 320 + 12*4).
+  TEST_ASSERT_EQUAL_FLOAT(2000.0f, rdF32(buf + 368));
+  TEST_ASSERT_EQUAL_FLOAT(2000.0f - 8.0f * 3, rdF32(buf + 368 + 3 * 4));
+
+  HeaderInfo g;
+  bool crc_ok = false;
+  TEST_ASSERT_TRUE(parseHeader(buf, sizeof(buf), g, crc_ok));
+  TEST_ASSERT_TRUE(crc_ok);
+  TEST_ASSERT_EQUAL_UINT16(kLoadSampleRecordSize, g.sample_rec_size);
+  for (int c = 0; c < 5; ++c)
+    TEST_ASSERT_EQUAL_FLOAT(2000.0f - 8.0f * static_cast<float>(c), g.channel_rate_hz[c]);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc32_check_vector);
   RUN_TEST(test_crc32_incremental_equals_oneshot);
   RUN_TEST(test_header_roundtrip_and_crc);
   RUN_TEST(test_header_calibration_provenance_roundtrip);
+  RUN_TEST(test_loadsample_record_roundtrip);
+  RUN_TEST(test_loadsample_writer_counts_per_channel);
+  RUN_TEST(test_header_channel_rate_roundtrip);
   RUN_TEST(test_writer_file_roundtrip_bit_exact);
   RUN_TEST(test_write_latency_record_roundtrip);
   RUN_TEST(test_write_latency_not_counted_but_crc_covered);

@@ -41,8 +41,8 @@
 #include "app/teensy_clock.h"
 #include "board_pins.h"
 #include "core/calibration.h"
-#include "core/channel_sync.h"
 #include "core/console_parser.h"
+#include "core/dock_state.h"
 #include "core/control_packet.h"
 #include "core/log_format.h"
 #include "core/log_naming.h"
@@ -79,14 +79,23 @@ char g_open_name[lognaming::kMaxLogNameLen] = {0};
 // Force nodes (CANOPY/EXTRACT/TENSION) clock each sample off the ADS1220 DRDY edge
 // (open question #3, resolved); STRUCT keeps the IntervalTimer. The fake-sensor
 // bench images have no real DRDY, so they stay on the IntervalTimer too.
-#if ((ADIS_ROLE == ADIS_ROLE_CANOPY) || (ADIS_ROLE == ADIS_ROLE_EXTRACT) || \
-     (ADIS_ROLE == ADIS_ROLE_TENSION)) && !defined(ADIS_FAKE_SENSORS)
-DrdyScheduler g_scheduler(g_clock, pins::kLoadAdcDrdy0);
+#if (ADIS_ROLE == ADIS_ROLE_TENSION) && !defined(ADIS_FAKE_SENSORS)
+// Rev B: one DRDY interrupt PER load channel (pins 15/23/24/25/28). Each ADS1220
+// runs on its own internal oscillator, so there is no shared sample clock.
+DrdyScheduler g_scheduler(g_clock, pins::kLoadAdcDrdy, config::kLoadChannels);
+#elif ((ADIS_ROLE == ADIS_ROLE_CANOPY) || (ADIS_ROLE == ADIS_ROLE_EXTRACT)) && \
+    !defined(ADIS_FAKE_SENSORS)
+DrdyScheduler g_scheduler(g_clock, pins::kLoadAdcDrdy0);  // one load channel
 #else
 IntervalTimerScheduler g_scheduler(g_clock);
 #endif
 NodeController g_ctrl;
 CalibrationStore g_cal;
+// Dock / charge interlock (Rev B, active-low CHG_STAT pin 4 + DOCK_DET pin 8).
+// A docked node is on/near charge in the aircraft or handling area: it must not
+// arm and its transmitter must be inhibited (core/dock_state.h). Polled in loop().
+DockState g_dock;
+bool g_charger_fault_prev = false;
 // RFM95W on SPI1 (its own bus, main-loop only). MISO1 must be moved to pin 39
 // (the SPI1 default MISO1 is pin 1, the GNSS serial pin). Stub until SX127x init.
 drivers::Rfm95Radio g_radio(SPI1, pins::kRadioCs, pins::kRadioRst,
@@ -110,11 +119,9 @@ PowerMonitor g_power(g_battmon, config::kLowBatteryVolts);
 #if !defined(ADIS_FAKE_SENSORS) && (ADIS_ROLE == ADIS_ROLE_TENSION)
 drivers::Ads1220LoadAdc g_load(pins::kLoadAdcCs, config::kLoadChannels,
                                pins::kLoadAdcDrdy0, g_cal);
-// Data-ready cross-check for the shared-clock 5-channel node (open question #3):
-// once a second confirm every device is ready when channel 0 is; a channel out of
-// step raises a fault and the node refuses to arm (the drop is never hidden).
-ChannelSyncMonitor g_sync(config::kLoadChannels);
-std::uint32_t g_last_sync_ms = 0;
+// Rev B: the ADS1220s run on independent internal oscillators (no shared clock),
+// so the per-channel MEASURED rate (Sampler::channelRateHz, stamped into the log
+// header) replaces the old once-a-second shared-clock "out of step" cross-check.
 #endif
 
 Sampler::Inputs makeInputs() {
@@ -199,6 +206,10 @@ logfmt::HeaderInfo buildHeader() {
        c < config::kLoadChannels && c < logfmt::kMaxChannels; ++c) {
     h.cal_zero[c] = g_cal.channel(static_cast<std::uint8_t>(c)).zero_count;
     h.cal_scale[c] = g_cal.channel(static_cast<std::uint8_t>(c)).kN_per_count;
+    // Per-channel measured rate seen so far (0 until enough edges; sampling runs
+    // from setup(), so by arm time this reflects the device's real rate). Rule 11:
+    // the value is UNVERIFIED until a real ADS1220 drives the DRDY edges.
+    h.channel_rate_hz[c] = g_sampler.channelRateHz(c);
   }
   h.calibration_in_use = g_cal.calibrated(config::kLoadChannels);
 #else
@@ -358,13 +369,14 @@ void handleRadio(const control::Packet& p) {
   // on — i.e. the operator is clear of the aircraft — so lift the transmit
   // inhibit and persist it, once. Until then the node has been receiving but
   // staying radio-silent (the power-up safe default).
-  if (g_link.transmitInhibited()) {
+  if (g_link.transmitInhibited() && !g_dock.docked()) {
     g_link.setTransmitInhibit(false);
     g_ps.tx_inhibit = 0;
     persist();
   }
   switch (p.command) {
     case control::Command::Arm:
+      if (g_dock.docked()) break;  // refuse arm while docked (Rev B safety)
       applyOutcome(g_ctrl.arm());
       break;
     case control::Command::Trigger:
@@ -544,6 +556,10 @@ class ConsoleHandler : public IConsoleHandler {
         out.print(F(" time_src=")); out.println(static_cast<int>(g_time.source()));
         break;
       case ConsoleCmd::Arm: {
+        if (g_dock.docked()) {
+          out.println(F("arm refused: docked (charge/dock power present)"));
+          break;
+        }
         const NodeOutcome o = g_ctrl.arm();
         applyOutcome(o);
         if (o.refusal != ArmRefusal::None) {
@@ -649,6 +665,13 @@ void setup() {
   // Wired trigger INPUT from the Sync Master: defined idle level when unplugged.
   pinMode(pins::kTrigIn, INPUT_PULLUP);
 
+  // Dock / charge sense (Rev B): active-low, open-drain with pull-ups. Read once
+  // up front so a node powered on while docked starts inhibited and refuses to arm.
+  pinMode(pins::kChargeStatus, INPUT_PULLUP);
+  pinMode(pins::kDockDetect, INPUT_PULLUP);
+  g_dock.updateDockDetect(digitalRead(pins::kDockDetect) == HIGH);
+  g_dock.updateChargeStatus(digitalRead(pins::kChargeStatus) == HIGH, millis());
+
   Serial.begin(115200);
   g_console.begin();
 
@@ -666,6 +689,8 @@ void setup() {
   // heard a valid master command (handleRadio lifts the inhibit) — so a node
   // powered in/near the aircraft, where the master is RADIO OFF, stays silent.
   g_link.setTransmitInhibit(g_ps.tx_inhibit != 0);
+  // A node powered up while docked stays inhibited regardless of the stored flag.
+  if (g_dock.docked()) g_link.setTransmitInhibit(true);
 
   // Timebase anchor (RTC fallback) until the GNSS PPS / Sync Master beacon
   // drivers feed g_time.onPpsEdge() / onBeacon() to discipline it. anchorFromRtc
@@ -731,18 +756,23 @@ void loop() {
   serviceRadio();       // control link (inert until the RFM95W driver lands)
   serviceReplyQueue();  // send a queued PING reply when its slot arrives
 
-#if !defined(ADIS_FAKE_SENSORS) && (ADIS_ROLE == ADIS_ROLE_TENSION)
-  // Once-a-second ADS1220 data-ready cross-check (open question #3): a channel
-  // out of step raises a fault and the node refuses to arm until it re-syncs.
-  if (millis() - g_last_sync_ms >= 1000u) {
-    g_last_sync_ms = millis();
-    g_sync.check(g_load.dataReadyMask());
-    if (g_sync.fault() && !g_ctrl.capturing()) {
-      g_ctrl.setSensorsHealthy(false);
-      Serial.println(F("FAULT: ADS1220 channel out of step (refusing to arm)"));
-    }
+  // Dock / charge interlock (Rev B, active-low): read CHG_STAT (pin 4) and
+  // DOCK_DET (pin 8). A docked node (DOCK_DET LOW = charge power present) must not
+  // arm and must inhibit its transmitter — it is on/near charge in the aircraft or
+  // handling area; a docked node mid-capture is stopped cleanly. A CHG_STAT ~2 Hz
+  // flash is a charger safety-timer fault (annunciated once per edge). The arm
+  // call sites gate on g_dock.docked(); the policy lives in core/dock_state.h.
+  g_dock.updateDockDetect(digitalRead(pins::kDockDetect) == HIGH);
+  g_dock.updateChargeStatus(digitalRead(pins::kChargeStatus) == HIGH, millis());
+  if (g_dock.docked()) {
+    g_link.setTransmitInhibit(true);                 // silent while docked
+    if (g_ctrl.capturing()) applyOutcome(g_ctrl.disarm());
   }
-#endif
+  if (g_dock.chargerTimerFault() != g_charger_fault_prev) {
+    g_charger_fault_prev = g_dock.chargerTimerFault();
+    if (g_charger_fault_prev)
+      Serial.println(F("WARN: charger safety-timer fault (CHG_STAT ~2 Hz flash)"));
+  }
 
   switch (g_ctrl.state()) {
     case NodeState::Idle:

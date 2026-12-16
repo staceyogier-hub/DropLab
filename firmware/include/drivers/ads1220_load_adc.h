@@ -8,22 +8,27 @@
 // through the CalibrationStore (Rule 8 — raw counts stay the calibrated unit of
 // record; the scale lives on the SD card, not in this driver).
 //
-// Sample timing (open question #3, RESOLVED — see CLAUDE.md): on force nodes the
-// DRDY falling edge is the sample clock; the sampler reads on that edge, not on an
-// IntervalTimer tick. In the preferred 5-channel mode a common external clock
-// (board_pins::kLoadAdcClkOut, FlexPWM) drives all devices and channel-0 DRDY is
-// the shared sample clock — readAllRaw() reads all five in that one interrupt.
-// dataReadyMask() backs the once-a-second data-ready cross-check that flags rows
-// and raises a fault if a channel falls out of step (core/channel_sync.h).
+// Sample timing (Rev B, 12 Dec 2026 — see CLAUDE.md / config.h): the carrier ties
+// every ADS1220 CLK pin to ground, so each device runs on its OWN internal
+// oscillator and fires its OWN DRDY (pins 15/23/24/25/28). There is NO shared
+// clock: the sampler reads + timestamps each channel on its own edge, and the
+// per-channel measured rate is written to the log header (core/channel_rate.h).
+// Pin 33 (kLoadAdcClkOut) is a SPARE — in the default build startExternalClock()
+// is NOT called and nothing drives it, so it stays an input / high-impedance.
+// dataReadyMask() exposes the per-device DRDY levels for the per-channel reads.
+//
+// The shared-external-clock variant (fit R25, remove R26) is OPT-IN only, behind
+// ADIS_ADS1220_SHARED_CLOCK (config::kAds1220ExternalClock). It is the ONLY build
+// that drives pin 33.
 //
 // UNVERIFIED (Rule 11), to confirm on hardware:
 //   * the register values (begin() does an RREG read-back-and-compare, so a
 //     missing or mis-wired device makes begin() return false and the node refuse
 //     to arm — it will not silently log zeros);
-//   * the external-clock frequency range, CLK-pin availability on the Olimex
-//     BB-ADS1220, and all pin choices (CLK 33, DRDY 15/23/24/25/28);
-//   * whether the ADS1220 needs a REGISTER SETTING to accept an external clock —
-//     an open datasheet question; NONE is written here (not guessed, Rule 11).
+//   * the internal-oscillator rate spread and all DRDY pin choices (15/23/24/25/28);
+//   * (opt-in shared-clock build only) CLK-pin availability on the Olimex
+//     BB-ADS1220, the achieved FlexPWM frequency, and whether the ADS1220 needs a
+//     register setting to accept an external clock — none is written (Rule 11).
 
 #pragma once
 

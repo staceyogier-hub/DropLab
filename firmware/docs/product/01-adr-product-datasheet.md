@@ -78,15 +78,17 @@ role.
 |------|---------------|
 | Processor board | PJRC **Teensy 4.1** — NXP i.MX RT1062, Arm Cortex‑M7 @ 600 MHz |
 | Flash / RAM (MCU board) | 8 MB flash, ~1 MB RAM (two 512 KiB banks) |
-| Firmware footprint | ~148–151 KB flash used (~2 % of 8 MB); acquisition buffers in RAM2 |
+| Firmware footprint | ~150–153 KB flash used (~2 % of 8 MB); acquisition buffers in RAM2 |
 | Mass storage | microSD via native **SDIO** (FIFO mode) |
-| Sampling clock | hardware `IntervalTimer` (STRUCT) / ADS1220 **DRDY** edge (force nodes) — never `loop()`/`delay()` |
+| Sampling clock | hardware `IntervalTimer` (STRUCT) / **per‑channel** ADS1220 **DRDY** edge (force & TENSION nodes; independent internal oscillators) — never `loop()`/`delay()` |
 | Firmware model | fixed ring buffer drained to SD by a lower‑priority task; overruns counted and written to the file |
 
 **Acquisition memory (per 2000 Hz node):** ring buffer sized to 0.25 s of
 drain‑slack + a rolling 3.0 s pre‑trigger history window, both placed in RAM2.
-Worst case (canopy/extract, 56‑byte motion sample) leaves ~28 % of RAM2 free;
-the tension role (32‑byte sample) leaves ~58 %.
+Every 2000 Hz role now uses a **56‑byte sample frame** — the motion nodes, and in
+Rev B the TENSION node too, whose per‑channel edge offsets grew its frame from 32
+to 56 bytes — so all three (canopy / extract / tension) leave **~28 % of RAM2 free**
+(147,744 B); the 500 Hz STRUCT role leaves **~80 %** (420,768 B).
 
 ---
 
@@ -105,9 +107,15 @@ Exact part numbers, official datasheets and register detail are in the companion
 | Real‑time clock | DS3231 (TCXO) | I²C | timebase fallback only |
 | Status | LED | GPIO | see `docs/led-patterns.md` |
 
-**Load channels.** A TENSION box carries up to five ADS1220 load links driven from
-a common clock, with channel‑0 DRDY as the shared sample clock and a once‑a‑second
-cross‑check that flags any channel out of step. Counts convert to **kN** per the
+**Load channels (Rev B — independent per‑channel clocking).** A TENSION box carries
+up to five ADS1220 load links on the **Olimex BB‑ADS1220** breakout, whose CLK pin
+is tied to ground, so **each ADS1220 free‑runs on its own internal oscillator**
+(~±2 %) — there is no shared clock. Each channel has its **own DRDY interrupt**
+(pins 15/23/24/25/28) and is **timestamped on its own edge**; the node writes one
+per‑channel load record (with that channel's absolute timestamp) and records each
+channel's **measured sample rate** in the file header. The host converter
+(`adr2csv.py`) groups the channels and **resamples them onto one uniform time grid**,
+reporting the per‑channel rates and the grid used. Counts convert to **kN** per the
 SD calibration file: `kN = (raw − zero) × scale`.
 
 **Signal convention (output CSV):** `vz` is negative for descent; `tension_kN` is

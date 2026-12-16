@@ -41,9 +41,11 @@ REC_SAMPLE = 1
 REC_TRIGGER = 2
 REC_TIMESTATE = 3
 REC_WRITELATENCY = 4
+REC_LOADSAMPLE = 5
 TRIGGER_RECORD_SIZE = 16
 TIMESTATE_RECORD_SIZE = 24
 WRITELATENCY_RECORD_SIZE = 16
+LOADSAMPLE_RECORD_SIZE = 16
 
 ROLE_TENSION = 4
 # header.time_source and time-state records carry the Timebase state.
@@ -117,17 +119,26 @@ def parse_header(buf):
     # exact numbers it was produced with, not an unverifiable flag.
     h["cal_zero"] = list(struct.unpack_from("<%di" % MAX_CHANNELS, buf, 272))
     h["cal_scale"] = list(struct.unpack_from("<%df" % MAX_CHANNELS, buf, 320))
+    # Per-channel MEASURED rate (Hz) at offset 368 (Rev B: independent oscillators).
+    h["channel_rate_hz"] = list(struct.unpack_from("<%df" % MAX_CHANNELS, buf, 368))
 
     if h["format_version"] != 1:
         raise FormatError("unsupported format_version %d" % h["format_version"])
     if h["channel_count"] > MAX_CHANNELS:
         raise FormatError("channel_count %d exceeds %d" %
                           (h["channel_count"], MAX_CHANNELS))
-    expect = 12 + 4 * h["channel_count"]
-    if h["sample_record_size"] != expect:
-        raise FormatError("sample_record_size %d inconsistent with channel_count "
-                          "%d (expected %d)" %
-                          (h["sample_record_size"], h["channel_count"], expect))
+    # A TENSION node (Rev B) logs per-channel LoadSample records; a motion node
+    # logs one Sample per row of 12 + 4*channel_count bytes.
+    if h["role"] == ROLE_TENSION:
+        if h["sample_record_size"] != LOADSAMPLE_RECORD_SIZE:
+            raise FormatError("TENSION sample_record_size %d != LoadSample size %d"
+                              % (h["sample_record_size"], LOADSAMPLE_RECORD_SIZE))
+    else:
+        expect = 12 + 4 * h["channel_count"]
+        if h["sample_record_size"] != expect:
+            raise FormatError("sample_record_size %d inconsistent with "
+                              "channel_count %d (expected %d)" %
+                              (h["sample_record_size"], h["channel_count"], expect))
 
     stored = struct.unpack_from("<I", buf, HEADER_SIZE - 4)[0]
     if crc32(buf[:HEADER_SIZE - 4]) != stored:
@@ -157,13 +168,16 @@ def parse_footer(buf):
 def walk_records(area, header, recover=False):
     """Parse records.
 
-    Returns (samples, triggers, timestates, latencies, truncated_bytes) where
-    latencies is a list of (t_us, max_write_us, burst_count) diagnostic records.
+    Returns (samples, triggers, timestates, latencies, loadsamples,
+    truncated_bytes). `samples` is the motion Sample stream; `loadsamples` is the
+    TENSION per-channel stream, a list of (t_us, seq, channel, kN). `latencies` is
+    a list of (t_us, max_write_us, burst_count) diagnostic records.
     """
     samples = []
     triggers = []
     timestates = []
     latencies = []
+    loadsamples = []
     sample_sz = header["sample_record_size"]
     trig_sz = header["trigger_record_size"] or TRIGGER_RECORD_SIZE
     n = len(area)
@@ -211,6 +225,16 @@ def walk_records(area, header, recover=False):
             max_write_us = struct.unpack_from("<I", area, pos + 12)[0]
             latencies.append((t_us, max_write_us, burst_count))
             pos += WRITELATENCY_RECORD_SIZE
+        elif rtype == REC_LOADSAMPLE:
+            if pos + LOADSAMPLE_RECORD_SIZE > n:
+                truncated = n - pos
+                break
+            channel = area[pos + 1]
+            seq = struct.unpack_from("<H", area, pos + 2)[0]
+            t_us = struct.unpack_from("<q", area, pos + 4)[0]
+            kN = struct.unpack_from("<f", area, pos + 12)[0]
+            loadsamples.append((t_us, seq, channel, kN))
+            pos += LOADSAMPLE_RECORD_SIZE
         else:
             if recover:
                 # No footer -> power loss: finish()/truncate() never ran, so the
@@ -226,7 +250,7 @@ def walk_records(area, header, recover=False):
             raise FormatError(
                 "unknown record type %d at record-area offset %d "
                 "(stream corrupt or misaligned)" % (rtype, pos))
-    return samples, triggers, timestates, latencies, truncated
+    return samples, triggers, timestates, latencies, loadsamples, truncated
 
 
 def measured_rate(samples):
@@ -318,6 +342,92 @@ def rows_for(header, samples):
             yield row
 
 
+def per_channel_series(header, loadsamples):
+    """Group LoadSample readings by channel: {c: [(t_us, kN), ...] sorted by t}."""
+    cc = header["channel_count"]
+    series = {c: [] for c in range(cc)}
+    for t_us, _seq, channel, kN in loadsamples:
+        if channel < cc:
+            series[channel].append((t_us, kN))
+    for c in series:
+        series[c].sort(key=lambda p: p[0])
+    return series
+
+
+def channel_measured_rate(pts):
+    """Measured rate (Hz) from a channel's own timestamps, or None."""
+    if len(pts) < 2:
+        return None
+    span = pts[-1][0] - pts[0][0]
+    if span <= 0:
+        return None
+    return (len(pts) - 1) * 1_000_000.0 / span
+
+
+def interp_channel(pts, t_us):
+    """Linear interpolation of a sorted (t_us, kN) series at t_us (clamped ends)."""
+    if not pts:
+        return 0.0
+    if t_us <= pts[0][0]:
+        return pts[0][1]
+    if t_us >= pts[-1][0]:
+        return pts[-1][1]
+    lo, hi = 0, len(pts) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if pts[mid][0] <= t_us:
+            lo = mid
+        else:
+            hi = mid
+    ta, va = pts[lo]
+    tb, vb = pts[hi]
+    if tb == ta:
+        return va
+    return va + (vb - va) * ((t_us - ta) / (tb - ta))
+
+
+def resample_tension(header, loadsamples, grid_rate):
+    """Resample every TENSION channel onto ONE common uniform grid.
+
+    The ADS1220s run on independent oscillators (Rev B), so each channel is logged
+    on its own timestamps; this re-grids them onto a shared grid so the DropLab CSV
+    carries one row per channel per grid time. The grid spans the OVERLAP window
+    [max first, min last] so no channel is extrapolated — with aligned channels
+    that is the full range and the grid points coincide with the samples (the
+    resample is then an identity, values bit-exact). grid_rate defaults to the
+    fastest measured channel.
+
+    Returns (rows, rates, grid_rate_used, n_grid) where rows is a list of
+    (t_us, channel, kN) and rates is {channel: measured Hz or None}.
+    """
+    series = per_channel_series(header, loadsamples)
+    rates = {c: channel_measured_rate(pts) for c, pts in series.items()}
+    present = [c for c in sorted(series) if len(series[c]) >= 1]
+    if not present:
+        return [], rates, grid_rate or 0.0, 0
+    if grid_rate is None or grid_rate <= 0:
+        meas = [r for r in rates.values() if r]
+        grid_rate = max(meas) if meas else float(header["row_rate_hz"] or 2000)
+    t0 = max(series[c][0][0] for c in present)
+    t1 = min(series[c][-1][0] for c in present)
+    rows = []
+    if t1 <= t0:
+        # No overlap (degenerate / single sample): emit each channel's own points.
+        for c in present:
+            for (t_us, kN) in series[c]:
+                rows.append((t_us, c, kN))
+        rows.sort()
+        return rows, rates, grid_rate, len(series[present[0]])
+    step = 1_000_000.0 / grid_rate
+    n_grid = int(round((t1 - t0) / step)) + 1
+    for k in range(n_grid):
+        tk = t0 + k * step
+        tk_i = int(round(tk))
+        for c in present:
+            rows.append((tk_i, c, interp_channel(series[c], tk)))
+    return rows, rates, grid_rate, n_grid
+
+
 def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
     with open(path, "rb") as fh:
         buf = fh.read()
@@ -336,8 +446,8 @@ def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
         warnings.append("no valid footer (power loss / truncation): record-area "
                         "CRC and overrun count cannot be checked")
 
-    samples, triggers, timestates, latencies, truncated = walk_records(
-        area, header, recover=recover)
+    (samples, triggers, timestates, latencies, loadsamples,
+     truncated) = walk_records(area, header, recover=recover)
     if truncated:
         if recover:
             warnings.append(
@@ -357,32 +467,74 @@ def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
                              (footer["record_area_crc32"], crc32(area)))
             return 1  # always fatal, regardless of --allow-gaps
 
-    # Measured (true) row rate from the logged timestamps, and optional resample
-    # onto a uniform grid for the downstream filters (open question #3).
-    mrate = measured_rate(samples)
-    resampled_rate = None
-    if resample_uniform and len(samples) >= 2:
-        resampled_rate = target_rate if target_rate else mrate
-        grid = resample(header, samples, resampled_rate)
-        emit_samples = [(t, 0, 0, ch) for (t, ch) in grid]
-    else:
-        emit_samples = samples
+    is_tension = header["role"] == ROLE_TENSION
 
-    # Write the CSV.
     writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
     writer.writeheader()
-    for row in rows_for(header, emit_samples):
-        writer.writerow(row)
+
+    # Per-branch state carried into the report below.
+    mrate = None
+    resampled_rate = None
+    emit_count = 0
+    ch_rates = {}          # TENSION: {channel: measured Hz or None}
+    grid_rate_used = None  # TENSION: the shared grid rate actually used
+    n_grid = 0             # TENSION: rows emitted per channel
+    gap_samples = samples  # the stream find_gaps() runs over
+
+    if is_tension:
+        # Rev B: the five ADS1220s run on INDEPENDENT internal oscillators (no
+        # shared clock), so every channel is logged on its OWN timestamps as a
+        # per-channel LoadSample record. The downstream DropLab filters assume a
+        # single uniform time grid, so re-grid all channels onto ONE grid here
+        # and say so (Rev B requirement). With aligned channels the grid points
+        # coincide with the samples and the resample is an identity (bit-exact).
+        trows, ch_rates, grid_rate_used, n_grid = resample_tension(
+            header, loadsamples, target_rate)
+        names = header["channel_names"]
+        for t_us, c, kN in trows:
+            row = {k: "" for k in CSV_COLUMNS}
+            row["node_id"] = names[c] or ("ch%d" % c)
+            row["t_s"] = fmt_time(t_us)
+            row["tension_kN"] = fmt_value(kN)
+            writer.writerow(row)
+        emit_count = len(trows)
+        # Gaps / dropped samples are judged on the reference channel (channel 0),
+        # cast to the (t_us, ...) shape find_gaps() expects.
+        series0 = per_channel_series(header, loadsamples).get(0, [])
+        gap_samples = [(t_us, 0, 0, ()) for (t_us, _kN) in series0]
+    else:
+        # Measured (true) row rate from the logged timestamps, and optional
+        # resample onto a uniform grid for the downstream filters (OQ#3).
+        mrate = measured_rate(samples)
+        if resample_uniform and len(samples) >= 2:
+            resampled_rate = target_rate if target_rate else mrate
+            grid = resample(header, samples, resampled_rate)
+            emit_samples = [(t, 0, 0, ch) for (t, ch) in grid]
+        else:
+            emit_samples = samples
+        for row in rows_for(header, emit_samples):
+            writer.writerow(row)
+        emit_count = len(emit_samples)
 
     # --- quality report (to stderr) ---
     state = STATE_NAMES.get(header["time_source"], str(header["time_source"]))
-    sys.stderr.write(
-        "converted %d sample record(s), %d trigger(s), %d time-state(s), "
-        "%d write-latency record(s); "
-        "role=%d rate=%dHz channels=%d timebase=%s est_err=%dus node=%s\n" %
-        (len(samples), len(triggers), len(timestates), len(latencies),
-         header["role"], header["row_rate_hz"], header["channel_count"], state,
-         header["est_time_error_us"], header["node_id"]))
+    if is_tension:
+        sys.stderr.write(
+            "converted %d load-sample record(s) over %d channel(s) -> %d CSV "
+            "row(s), %d trigger(s), %d time-state(s), %d write-latency record(s); "
+            "role=%d rate=%dHz channels=%d timebase=%s est_err=%dus node=%s\n" %
+            (len(loadsamples), header["channel_count"], emit_count,
+             len(triggers), len(timestates), len(latencies),
+             header["role"], header["row_rate_hz"], header["channel_count"],
+             state, header["est_time_error_us"], header["node_id"]))
+    else:
+        sys.stderr.write(
+            "converted %d sample record(s), %d trigger(s), %d time-state(s), "
+            "%d write-latency record(s); "
+            "role=%d rate=%dHz channels=%d timebase=%s est_err=%dus node=%s\n" %
+            (len(samples), len(triggers), len(timestates), len(latencies),
+             header["role"], header["row_rate_hz"], header["channel_count"],
+             state, header["est_time_error_us"], header["node_id"]))
     # Calibration provenance (Rule 8 / item 4): print the exact zero + scale the
     # capture was produced with, or flag it UNCALIBRATED so the values are never
     # mistaken for calibrated kN.
@@ -404,7 +556,24 @@ def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
                          (mrate, header["row_rate_hz"]))
     if resampled_rate is not None:
         sys.stderr.write("  resampled to a uniform %.3f Hz grid (%d row(s), "
-                         "gap-free)\n" % (resampled_rate, len(emit_samples)))
+                         "gap-free)\n" % (resampled_rate, emit_count))
+    if is_tension:
+        # Rev B independent oscillators: report EACH channel's own measured rate
+        # (from the logged per-channel timestamps) next to the rate the firmware
+        # measured on-node and stored in the header, then the shared grid used.
+        hdr_rates = header["channel_rate_hz"]
+        for c in range(header["channel_count"]):
+            meas = ch_rates.get(c)
+            name = names[c] or ("ch%d" % c)
+            meas_s = ("%.3f Hz" % meas) if meas is not None else "n/a (<2 samples)"
+            sys.stderr.write("  channel %d (%s) measured rate: %s "
+                             "(header on-node %.3f Hz)\n" %
+                             (c, name, meas_s, hdr_rates[c]))
+        sys.stderr.write("  resampled %d channel(s) onto one uniform %.3f Hz "
+                         "grid (%d row(s)/channel); the channels run on "
+                         "independent oscillators and are logged on their own "
+                         "timestamps\n" %
+                         (header["channel_count"], grid_rate_used or 0.0, n_grid))
     if latencies:
         worst = max(l[1] for l in latencies)
         sys.stderr.write("  SD write latency: worst %d us over %d record(s) "
@@ -424,7 +593,7 @@ def convert(path, out, allow_gaps, resample_uniform=False, target_rate=None):
     if overruns:
         warnings.append("%d sample(s) were dropped (ring overrun, Rule 4)" % overruns)
 
-    gaps = find_gaps(samples, header["row_rate_hz"])
+    gaps = find_gaps(gap_samples, header["row_rate_hz"])
     for i, prev_t, t, missed in gaps[:20]:
         if missed > 0:
             sys.stderr.write("  gap before sample %d: %ss -> %ss (~%d missed)\n" %

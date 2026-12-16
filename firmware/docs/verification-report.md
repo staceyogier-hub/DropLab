@@ -8,6 +8,28 @@ no SD card were in the loop. The purpose of this report is to say exactly what
 *was* checked, what *was not*, and what has to happen on the bench before any of
 it can be trusted.
 
+> **Rev B reconciliation (12 Dec 2026) — read before the rounds below.** The
+> rounds **V1–V8** were run against the earlier design (source commit `507fd57`),
+> which assumed a **shared ADS1220 clock** (Teensy pin 33 FlexPWM) and a
+> **channel-0 DRDY shared sample clock** with a once-a-second "channels out of
+> step" cross-check (`core/channel_sync.h`, `test_channel_sync`). The
+> authoritative KiCad **ADR Rev B** design removed all of that: the load breakout
+> is the **Olimex BB‑ADS1220** with CLK tied to ground, so every ADS1220 runs on
+> its **own internal oscillator** (~±2 %). The firmware now gives each TENSION
+> channel its **own DRDY interrupt** (pins 15/23/24/25/28) and its **own timestamp
+> per sample**, writes a per-channel **`LoadSample`** record (type 5) and a
+> per-channel measured rate in the header (`channel_rate_hz[12]`), and
+> `tools/adr2csv.py` resamples the channels onto one uniform grid. `channel_sync.h`
+> and `test_channel_sync` were **deleted** and replaced by `test_channel_rate`
+> (per-channel rate) and `test_dock_state` (the new Rev B dock/charge interlock);
+> pin 33 (`ADC_CLK_T`) is **spare** and the default build never drives it. Where a
+> round or an UNVERIFIED item below mentions the shared clock or the cross-check,
+> read it as **superseded** by this note; **UNVERIFIED items 5 and 7 are restated
+> for Rev B** in §(UNVERIFIED list). The V1–V8 prose is kept verbatim as the record
+> of what commit `507fd57` checked; the Rev B firmware is re-gated by `make test`
+> (now including `tools/test_pins_revb.py` and `tools/test_ads1220_clock.py`) and
+> awaits its own numbered report once it has a frozen commit.
+
 - **Source commit:** `507fd57` (`claude/adr-firmware`), parent `a43a8f9`.
 - **Build host:** PlatformIO Core 6.2.0, Teensy platform, `teensy41` board; host
   tests with g++ in the `native` env.
@@ -67,7 +89,9 @@ force-node DRDY sample-clock model; and the once-a-second 5-channel data-ready
 cross-check.
 **Result:** `test_node_state`, `test_trigger`, `test_calibration`,
 `test_console`, `test_radio`, `test_ads1220`, `test_syncmaster`,
-`test_channel_sync`, `test_radio_logging` pass; the radio-during-logging suite
+`test_channel_sync` (at commit `507fd57`; **deleted in Rev B** — replaced by
+`test_channel_rate` + `test_dock_state`, see the Rev B note above),
+`test_radio_logging` pass; the radio-during-logging suite
 shows an hour of beacon/roll-call traffic concurrent with 2000 Hz logging causing
 **zero** late/missed samples and zero overruns on SPI1, and misses when both are
 forced onto one bus (the bus split is load-bearing). **Not on hardware:** the
@@ -522,19 +546,25 @@ that would retire it.
 4. **ADS1220 register values** (Reg0 `0x0E`, Reg1 `0xD4`, Reg2 `0x40`, Reg3
    `0x00`). **Closes when:** `begin()`'s read-back-and-compare succeeds against a
    real ADS1220 and a known bridge load reads the expected counts→kN.
-5. **ADS1220 external common clock** (pin 33 FlexPWM, target ~4.096 MHz).
-   **Closes when:** pin 33 is scoped for the achieved frequency, the resulting
-   sample rate is read back, CLK-pin availability on the Olimex BB-ADS1220 is
-   confirmed, and the datasheet question "does the ADS1220 need a register bit to
-   accept an external clock?" is answered. *(The clock-source step is isolated
-   and inert until then — no invented register, Rule 11.)*
+5. **Per-channel ADS1220 internal-oscillator rate** (Rev B — no shared clock).
+   Each ADS1220 free-runs on its internal oscillator (~±2 %); the firmware records
+   each channel's **measured** rate in the header (`channel_rate_hz`) and
+   `adr2csv.py` resamples onto one grid. **Closes when:** pin 33 (`ADC_CLK_T`) is
+   confirmed **undriven** on hardware, each channel's measured rate is read back
+   and is within tolerance of 2000 SPS, and the five rates are seen to differ as
+   expected. *(The optional shared-clock path `-D ADIS_ADS1220_SHARED_CLOCK` (pin
+   33 FlexPWM) stays isolated and inert — it applies only to a future breakout that
+   exposes CLK, and the datasheet question "does the ADS1220 need a register bit to
+   accept an external clock?" remains unanswered; no invented register, Rule 11.)*
 6. **ADS1220 RESET→WREG 500 µs delay**. **Closes when:** confirmed against the
    datasheet timing and/or scoped on hardware.
-7. **Force-node DRDY-driven sampling + 5-channel data-ready cross-check**
-   (`core/channel_sync.h`): DRDY interrupt attach, START/SYNC skew, and the
-   ≥50 %-period read budget. **Closes when:** measured on hardware with the DRDY
-   lines attached and the per-second cross-check exercised with a real
-   out-of-step channel.
+7. **Per-channel DRDY-driven sampling + per-channel timestamps** (Rev B): each of
+   the five TENSION channels has its own DRDY line (15/23/24/25/28) and is
+   timestamped on its own edge; there is no shared edge and no cross-check (both
+   removed with the shared clock). **Closes when:** measured on hardware with all
+   five DRDY lines attached, each channel's edge-to-timestamp path exercised, the
+   ≥50 %-period read budget confirmed, and `adr2csv.py` shown to resample the
+   per-channel streams onto one grid (host side: `test_channel_rate`).
 8. **Sampling-interrupt NVIC priority is not set** (design gap; both schedulers
    at default 128). **Closes when:** a priority is chosen and bench-validated for
    worst-case ISR-entry jitter (`IntervalTimer::priority()` for the timer path;

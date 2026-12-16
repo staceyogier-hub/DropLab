@@ -10,10 +10,22 @@ Each step says the **expected reading** and **what to do if it is wrong**. A ste
 that is wrong is a stop: fix it (or escalate) before moving on.
 
 You will need: a bench PSU with an adjustable **current limit** and a current
-display; a multimeter (continuity + DC volts); the two KiCad connection lists
-(`hardware/ADR_carrier_connections.csv`, `hardware/SyncMaster_connections.csv`);
-and a USB cable. For the radio steps, a second radio (or the Sync Master) and a
-dummy load / antenna. **Do not transmit without a proper antenna or dummy load.**
+display; a multimeter (continuity + DC volts); the Rev B Teensy pin map
+(`hardware/ADR_RevB_teensy_pinmap.csv`) and, for the Sync Master, the KiCad
+connection list (`hardware/SyncMaster_connections.csv`); and a USB cable. For the
+radio steps, a second radio (or the Sync Master) and a dummy load / antenna.
+**Do not transmit without a proper antenna or dummy load.**
+
+> **Board revision.** This procedure is for **ADR Rev B** (the authoritative KiCad
+> design issued 2026‑12‑12). Rev B removed the shared ADS1220 clock: the load
+> breakout is the **Olimex BB‑ADS1220** whose CLK pin is tied to ground, so every
+> ADS1220 runs on its **own internal oscillator** (~±2 %) and there is **no common
+> clock net**. Teensy pin **33** (`ADC_CLK_T`) is therefore **spare** and the
+> default firmware never drives it. Each TENSION channel has its **own DRDY
+> interrupt** (pins 15/23/24/25/28) and its **own timestamp per sample**; the
+> converter resamples the channels onto one grid. Rev B also brings out
+> **`CHG_STAT`=4** (charger status) and **`DOCK_DET`=8** (dock detect), both
+> **active‑low**.
 
 The firmware's own aids on the bench:
 - **Fake-sensor images** (`adr_struct_fake`, `adr_tension_fake`) exercise the
@@ -41,22 +53,27 @@ biggest paper-only assumption (the pin map, UNVERIFIED item 16).
     GND**. Expected: **no short** (a few hundred Ω to some kΩ, falling as bulk
     caps charge — not 0 Ω). *If 0 Ω / beeps:* stop; find the short.
 
-0c. **Pin continuity vs the CSV.** For each net in the connection list, ring out
-    the Teensy pin to the device pad and confirm it matches
-    `hardware/*.csv`. Pay special attention to the nets the firmware cares about
-    most: `CS_ADXL`=10, `CS_IMU`=9, the five `CS_LOAD`=14/16/17/20/21, the
-    channel-0 DRDY `LOAD_DRDY`=15, the SPI1 radio nets (`SPI1_MOSI`=26,
-    `SPI1_SCK`=27, `SPI1_MISO`=39, `CS_LORA`=38, `LORA_INT`=37, `LORA_RST`=36),
-    the ext-clock `ADC_CLK`=33, I2C 18/19, GNSS 0/1 + PPS 5. On the Sync Master,
+0c. **Pin continuity vs the pin map.** For each net in
+    `hardware/ADR_RevB_teensy_pinmap.csv`, ring out the Teensy pin to the device
+    pad and confirm it matches. Pay special attention to the nets the firmware
+    cares about most: `CS_ADXL`=10, `CS_IMU`=9, the five `CS_LOAD`=14/16/17/20/21,
+    the **five per-channel DRDY** lines `DRDY1..5`=15/23/24/25/28, the SPI1 radio
+    nets (`SPI1_MOSI`=26, `SPI1_SCK`=27, `SPI1_MISO`=39, `CS_LORA`=38,
+    `LORA_INT`=37, `LORA_RST`=36), `CHG_STAT`=4 and `DOCK_DET`=8, I2C 18/19,
+    GNSS 0/1 + PPS 5. **Pin 33 (`ADC_CLK_T`) is spare on Rev B** — the Olimex
+    BB‑ADS1220 ties CLK to ground, so there is no clock net to the ADS1220s;
+    confirm pin 33 is **not** wired to any ADC CLK pad. On the Sync Master,
     confirm the radio is on the **primary** SPI (11/12/13), not SPI1, and the LED
     is on pin 4.
-    *If any net disagrees:* the board is wired differently from the CSV the
-    firmware was built against. **The code is built to the CSV** — either the CSV
-    is stale (update it, re-run `make pins`, rebuild) or the board is wrong. Do
-    not power a board whose CS/DRDY/clk nets do not match.
+    *If any net disagrees:* the board is wired differently from the pin map the
+    firmware was built against. **The code is built to the pin map** — either the
+    pin map is stale (update it, re-run `make pins`, rebuild) or the board is
+    wrong. Do not power a board whose CS/DRDY nets do not match.
 
-> `tools/test_pins.py` already proves `board_pins.h` matches the CSV. Step 0c
-> proves the *physical board* matches the CSV. Both must hold.
+> `tools/test_pins_revb.py` already proves `board_pins.h` matches
+> `hardware/ADR_RevB_teensy_pinmap.csv` (and `tools/test_pins.py` keeps the Sync
+> Master honest against its CSV). Step 0c proves the *physical board* matches the
+> pin map. Both must hold.
 
 ---
 
@@ -116,6 +133,23 @@ pio run -e adr_struct_fake -t upload      # hardware only
     ≥50 % of the sample period free. **This is the first real measurement of item
     15** — record the histogram; a slow card here predicts dropped samples at
     2000 Hz.
+
+2e. **Dock / charge interlock (Rev B).** `DOCK_DET`=8 and `CHG_STAT`=4 are both
+    **active‑low** (open‑drain, `INPUT_PULLUP`). Exercise them with the board on
+    the bench:
+    - **Docked (DOCK_DET LOW):** the node must **refuse to arm** and its
+      transmitter must be **inhibited** (`DockState::mayArm()` false,
+      `transmitInhibited()` true). Pull pin 8 low and confirm an arm attempt is
+      refused and no reply transmits.
+    - **Undocked (DOCK_DET HIGH):** arming is allowed again (subject to the other
+      interlocks). Release pin 8 and confirm.
+    - **Charging (CHG_STAT LOW steady):** reported as charging; **not** a fault.
+    - **Charger fault (CHG_STAT ~2 Hz flash):** toggling pin 4 at ~2 Hz for ≥2 s
+      (≥4 edges) must set `chargerTimerFault()` (BQ24074 safety‑timer flash). A
+      single connect/disconnect bounce must **not** trip it.
+    *If the logic is inverted* (arms while docked, or treats steady‑LOW charging as
+    a fault): the raw‑level convention is wrong — `level_high == true` means the pin
+    reads HIGH (idle/undocked/not‑charging). Host‑tested by `test_dock_state`.
 
 ---
 
@@ -178,20 +212,39 @@ arm** until each driver is present — bring them up one at a time.
     *If read-back mismatches:* the node refuses to arm (by design) — the register
     values or wiring are wrong; do not "force" it.
 
-5b. **External clock (5-channel TENSION).** Scope **pin 33** for the achieved
-    FlexPWM frequency (target ~4.096 MHz) and read back the resulting sample rate
-    (UNVERIFIED item 5). Confirm the datasheet question — does the ADS1220 need a
-    register bit to accept the external clock? The clock-source step is inert
-    until this is answered; do not enable it on a guess.
+5b. **Per-channel internal-oscillator rate (5-channel TENSION).** Rev B has **no
+    shared clock** — each ADS1220 free-runs on its own internal oscillator. Confirm
+    **pin 33 (`ADC_CLK_T`) is NOT driven** by the default build (a scope on pin 33
+    should show it idle/static, not a ~4 MHz clock), then read back each channel's
+    **measured sample rate** from the log header (`channel_rate_hz[0..4]`, printed
+    by `adr2csv.py`). Expected: each channel near 2000 SPS within the ADS1220's
+    internal-oscillator tolerance (~±2 %); the five rates differ slightly because
+    the oscillators are independent. **This closes UNVERIFIED item 5.**
+    The optional shared-clock path (`-D ADIS_ADS1220_SHARED_CLOCK`, pin 33 FlexPWM)
+    is **inert by default** and only applies to a breakout that exposes CLK — the
+    Olimex BB‑ADS1220 ties CLK to ground, so leave it off unless a future board
+    wires the clock *and* the datasheet question (does the ADS1220 need a register
+    bit to accept an external clock?) is answered. *If pin 33 shows a clock:* the
+    shared-clock macro has been enabled in error — do not drive the grounded CLK
+    pin of the breakout.
 
-5c. **5-channel data-ready cross-check.** Confirm all five converters show
-    data-ready together on the channel-0 DRDY edge; force one out of step and
-    confirm the firmware flags the rows and raises a fault (it should — see
-    `test_channel_sync`). Confirm the five reads leave ≥50 % of the period free
-    (item 7).
+5c. **Per-channel DRDY + timestamp.** Confirm each of the five converters raises
+    its **own** DRDY (pins 15/23/24/25/28) and that every sample carries its own
+    timestamp — there is no shared sample edge on Rev B. Scope two channels' DRDY
+    lines together: they are expected to drift relative to each other (separate
+    oscillators), not to fire in lockstep. Confirm each channel's read leaves
+    ≥50 % of its period free (item 7), and that `adr2csv.py` groups the per-channel
+    streams and **resamples them onto one uniform grid**, reporting each channel's
+    measured rate (host-tested by `test_channel_rate`). **This closes UNVERIFIED
+    item 7.**
 
 5d. **Motion sensors** (ADXL375, ISM330DHCX, BMP390) as their drivers are written
     — each against its datasheet/library (Rule 11), none is implemented yet.
+    **ISM330DHCX breakout (SparkFun):** the firmware talks to it over **SPI**
+    (CS 9), so the breakout's **I2C mode must be disabled before fitting** — open
+    the SparkFun ISM330DHCX board's I2C jumper(s) (the ones that hold SDX/SCX /
+    the I2C pull-ups); left closed, the part stays in I2C mode and will not answer
+    on SPI.
 
 ---
 
@@ -257,11 +310,14 @@ A role is bench-verified when, for that board:
 - [ ] Timebase disciplines from GNSS PPS with no backward time step (items 9, 10).
 - [ ] Radio: receives a beacon; transmits only one inhibited-by-default reply, at
       the cleared frequency/power (items 2, 3, 11).
-- [ ] ADS1220 read-back passes and a known load reads correct kN; external clock
-      frequency/rate scoped; 5-ch cross-check flags a forced out-of-step channel
+- [ ] ADS1220 read-back passes and a known load reads correct kN; pin 33
+      confirmed undriven; each channel's internal-oscillator rate read back from
+      the header; per-channel DRDY confirmed independent with ≥50 % period free
       (items 4, 5, 7).
 - [ ] EEPROM re-arm + transmit-inhibit flags survive a power cycle and a watchdog
       reset (items 12, 13).
+- [ ] Dock interlock: node refuses to arm and inhibits TX while docked
+      (DOCK_DET LOW); charger‑timer flash raises `chargerTimerFault()` (Step 2e).
 
 Only when every box is ticked for every role has the firmware been shown to work
 **on the hardware**. Until then it is verified against the design on a computer,

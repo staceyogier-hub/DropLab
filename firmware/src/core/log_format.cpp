@@ -93,7 +93,11 @@ std::size_t serialiseHeader(const HeaderInfo& h, std::uint8_t* out,
   putU32(out + 16, h.row_rate_hz);
   out[20] = h.time_source;
   out[21] = h.calibration_in_use ? 0x01 : 0x00;
-  putU16(out + 22, static_cast<std::uint16_t>(sampleRecordSize(h.channel_count)));
+  const std::uint16_t srs =
+      h.sample_rec_size != 0
+          ? h.sample_rec_size
+          : static_cast<std::uint16_t>(sampleRecordSize(h.channel_count));
+  putU16(out + 22, srs);
   putU16(out + 24, static_cast<std::uint16_t>(kTriggerRecordSize));
   // 26..32 reserved (zero)
   putI64(out + 32, h.start_utc_us);
@@ -112,7 +116,12 @@ std::size_t serialiseHeader(const HeaderInfo& h, std::uint8_t* out,
     putI32(out + kCalZeroOff + c * 4, h.cal_zero[c]);
     putF32(out + kCalScaleOff + c * 4, h.cal_scale[c]);
   }
-  // 368 .. (kHeaderSize-4) reserved (zero)
+  // Per-channel measured rate (12 x float32) spans 368..416 (prev. reserved).
+  constexpr std::size_t kChanRateOff = kCalScaleOff + kMaxChannels * 4;  // 368
+  for (std::size_t c = 0; c < kMaxChannels; ++c) {
+    putF32(out + kChanRateOff + c * 4, h.channel_rate_hz[c]);
+  }
+  // 416 .. (kHeaderSize-4) reserved (zero)
   putU32(out + (kHeaderSize - 4), crc32(out, kHeaderSize - 4));
   return kHeaderSize;
 }
@@ -131,6 +140,18 @@ std::size_t serialiseSample(std::int64_t t_us, const float* channels,
     putF32(out + 12 + c * 4, channels ? channels[c] : 0.0f);
   }
   return sz;
+}
+
+std::size_t serialiseLoadSample(std::int64_t t_us, std::uint8_t channel,
+                                std::uint16_t seq, float kN, std::uint8_t* out,
+                                std::size_t out_cap) {
+  if (out_cap < kLoadSampleRecordSize) return 0;
+  out[0] = static_cast<std::uint8_t>(RecordType::LoadSample);
+  out[1] = channel;
+  putU16(out + 2, seq);
+  putI64(out + 4, t_us);
+  putF32(out + 12, kN);
+  return kLoadSampleRecordSize;
 }
 
 std::size_t serialiseTrigger(std::int64_t t_us, std::uint8_t source,
@@ -199,6 +220,7 @@ bool parseHeader(const std::uint8_t* in, std::size_t in_len, HeaderInfo& out,
   out.role = getU16(in + 12);
   out.channel_count = getU16(in + 14);
   out.row_rate_hz = getU32(in + 16);
+  out.sample_rec_size = getU16(in + 22);
   out.time_source = in[20];
   out.calibration_in_use = (in[21] & 0x01) != 0;
   out.start_utc_us = static_cast<std::int64_t>(getU64(in + 32));
@@ -216,6 +238,10 @@ bool parseHeader(const std::uint8_t* in, std::size_t in_len, HeaderInfo& out,
   for (std::size_t c = 0; c < kMaxChannels; ++c) {
     out.cal_zero[c] = getI32(in + kCalZeroOff + c * 4);
     out.cal_scale[c] = getF32(in + kCalScaleOff + c * 4);
+  }
+  constexpr std::size_t kChanRateOff = kCalScaleOff + kMaxChannels * 4;  // 368
+  for (std::size_t c = 0; c < kMaxChannels; ++c) {
+    out.channel_rate_hz[c] = getF32(in + kChanRateOff + c * 4);
   }
   crc_ok = (getU32(in + (kHeaderSize - 4)) == crc32(in, kHeaderSize - 4));
   return true;

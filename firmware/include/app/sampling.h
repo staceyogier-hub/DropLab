@@ -26,6 +26,7 @@
 #include <cstdint>
 
 #include "config.h"
+#include "core/channel_rate.h"
 #include "core/log_format.h"
 #include "core/log_writer.h"
 #include "core/scheduler.h"
@@ -89,6 +90,12 @@ class Sampler : public ISampleSink {
   }
   static const char* channelName(std::uint16_t index);
 
+  // Per-channel MEASURED sample rate (Hz) seen so far, from each channel's own
+  // DRDY-edge timestamps (TENSION; 0 for motion roles or an out-of-range index).
+  // The caller stamps these into the log header (channel_rate_hz), and
+  // tools/adr2csv.py also recomputes the rate from the logged timestamps.
+  float channelRateHz(std::uint16_t channel) const;
+
   std::uint32_t overruns() const;
   std::size_t ringCapacity() const;
   std::size_t ringStorageBytes() const;
@@ -100,6 +107,11 @@ class Sampler : public ISampleSink {
  private:
   Inputs in_;
   std::uint16_t seq_ = 0;
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  // Measures each load channel's real rate from its own DRDY-edge timestamps
+  // (Rev B: independent internal oscillators). Fed in onSampleTick.
+  ChannelRateMeter rate_meter_{config::kLoadChannels};
+#endif
 };
 
 }  // namespace adis

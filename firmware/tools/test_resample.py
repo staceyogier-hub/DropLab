@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
-"""Test adr2csv's measured-rate reporting and uniform resampling.
+"""Test adr2csv's measured-rate reporting and uniform resampling (motion roles).
 
-A converter running 2% fast and one 2% slow must both convert to gap-free rows
-with correct timestamps, and adr2csv must report the true (measured) rate.
+A force MOTION node (CANOPY/EXTRACT) reads its sensors on the ADS1220 DRDY edge,
+so its row cadence is the converter's own rate (nominally 2000 SPS +/- oscillator
+tolerance), not the header nominal. `adr2csv --resample` maps those true-timestamp
+rows onto a uniform grid for the downstream filters and reports the MEASURED rate.
+
+This builds a motion log 2% fast and one 2% slow and checks both convert to
+gap-free rows with correct timestamps, adr2csv reports the true (measured) rate,
+and the resampled grid is uniform at that rate with endpoints preserved.
+
+(Rev B TENSION no longer uses this path: it logs per-channel LoadSample records
+and ALWAYS resamples onto one grid — exercised by tools/test_end_to_end.py's skew
+test. This test keeps coverage of the motion `--resample` path.)
+
 Standard library only; run directly (exit 0 = pass).
 """
 import contextlib
@@ -19,31 +30,34 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adr2csv  # noqa: E402
 
 NOMINAL_HZ = 2000
-A = (1.0, 2.0)   # per-channel ramp intercepts (kN)
-B = (10.0, -5.0)  # per-channel ramp slopes (kN per second)
+ROLE_CANOPY = 2
+A = (1.0, 2.0)    # per-channel ramp intercepts
+B = (10.0, -5.0)  # per-channel ramp slopes (per second)
 START_US = 1_000_000_000
+# Motion channel names that map to CSV columns (adr2csv.MOTION_NAME_TO_COLUMN).
+NAMES = (b"ax_g", b"ay_g")
 
 
-def build_tension_log(rate_true_hz, n):
-    """A valid ADR v1 TENSION log: n samples at rate_true_hz, 2 channels, each a
-    linear ramp in time so linear resampling is exact."""
+def build_motion_log(rate_true_hz, n):
+    """A valid ADR v1 MOTION (CANOPY) log: n Sample records at rate_true_hz, 2
+    channels, each a linear ramp in time so linear resampling is exact."""
     cc = 2
     h = bytearray(adr2csv.HEADER_SIZE)
     h[0:4] = adr2csv.FILE_MAGIC
     struct.pack_into("<H", h, 4, 1)              # format_version
     struct.pack_into("<H", h, 6, adr2csv.HEADER_SIZE)
     struct.pack_into("<I", h, 8, 0x010100)       # firmware_version
-    struct.pack_into("<H", h, 12, adr2csv.ROLE_TENSION)
+    struct.pack_into("<H", h, 12, ROLE_CANOPY)
     struct.pack_into("<H", h, 14, cc)
     struct.pack_into("<I", h, 16, NOMINAL_HZ)    # header NOMINAL rate
     h[20] = 2                                    # time_source gnss
-    h[21] = 1                                    # calibration_in_use
-    struct.pack_into("<H", h, 22, 12 + 4 * cc)   # sample_record_size
+    h[21] = 0                                    # calibration_in_use (motion: n/a)
+    struct.pack_into("<H", h, 22, 12 + 4 * cc)   # sample_record_size (motion)
     struct.pack_into("<H", h, 24, adr2csv.TRIGGER_RECORD_SIZE)
     struct.pack_into("<q", h, 32, START_US)
     struct.pack_into("<q", h, 40, 10)
-    h[48:48 + 7] = b"TENSION"
-    for c, nm in enumerate((b"SLING-L1", b"SLING-L2")):
+    h[48:48 + 8] = b"CANOPY-1"
+    for c, nm in enumerate(NAMES):
         off = 80 + c * adr2csv.NAME_LEN
         h[off:off + len(nm)] = nm
     struct.pack_into("<I", h, adr2csv.HEADER_SIZE - 4,
@@ -94,19 +108,14 @@ def parse_measured(stderr):
 
 def times_from_csv(csv_text):
     rows = list(csv.DictReader(io.StringIO(csv_text)))
-    # TENSION emits one row per channel per time; collapse to unique times in order.
-    times, seen = [], set()
-    for r in rows:
-        t = r["t_s"]
-        if t not in seen:
-            seen.add(t)
-            times.append(float(t))
+    # A motion node emits one row per sample time.
+    times = [float(r["t_s"]) for r in rows]
     return rows, times
 
 
 def check_rate(rate_true_hz, label):
     n = 4000
-    data = build_tension_log(rate_true_hz, n)
+    data = build_motion_log(rate_true_hz, n)
 
     # Plain convert: no gaps flagged (+-2% is within tolerance), rate reported.
     rc, _out, err = run_convert(data, resample=False)
@@ -132,13 +141,12 @@ def check_rate(rate_true_hz, label):
     # Endpoints preserved.
     assert abs(times[0] - START_US / 1e6) < 1e-6, "%s: first t %.6f" % (label,
                                                                         times[0])
-    # Interpolated values match the linear ramp at a mid grid point.
-    mid = rows[2 * (len(times) // 2)]  # first channel row at the middle time
+    # Interpolated values match the linear ramp at a mid grid point (ax_g column).
+    mid = rows[len(times) // 2]
     rel_s = float(mid["t_s"]) - START_US / 1e6
     expect0 = A[0] + B[0] * rel_s
-    assert abs(float(mid["tension_kN"]) - expect0) < 1e-2, \
-        "%s: ch0 %.4f vs expected %.4f" % (label, float(mid["tension_kN"]),
-                                           expect0)
+    assert abs(float(mid["ax_g"]) - expect0) < 1e-2, \
+        "%s: ax_g %.4f vs expected %.4f" % (label, float(mid["ax_g"]), expect0)
     print("PASS %s: measured %.2f Hz, uniform grid %.2f Hz, %d grid rows" % (
         label, mrate, grid_hz, len(times)))
 

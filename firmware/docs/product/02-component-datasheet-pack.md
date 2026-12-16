@@ -238,6 +238,16 @@ two's‑complement, MSB first**.
 Reg3 0x00 — map onto these fields; they are datasheet‑derived and read back in
 `begin()`, but remain UNVERIFIED until confirmed on a real device.)*
 
+**Clock source (Rev B).** The ADS1220 runs from an **external clock on the CLK pin
+when one is applied, or its on‑chip oscillator when CLK is tied low**. The Rev B
+load breakout (**Olimex BB‑ADS1220**) ties CLK to ground, so every device runs on
+its **internal oscillator** — the firmware does **not** drive an external clock
+(Teensy pin 33 is spare). Each channel therefore free‑runs at a slightly different
+rate; the node records each channel's **measured** rate and the host converter
+resamples to one grid. The internal‑oscillator frequency tolerance is a datasheet
+figure to confirm against SBAS501D on first silicon (**UNVERIFIED**; the firmware
+works to a nominal ~±2 %).
+
 ---
 
 ## 9. Solomon Systech SSD1306 — 128×64 OLED controller (Sync Master display)

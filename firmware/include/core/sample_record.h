@@ -41,19 +41,26 @@ struct MotionSample {
   std::uint8_t _pad = 0;      // explicit padding to a predictable size
 };
 
-// Extra TensionSample.flags bit, above the per-channel valid bits (0 ..
-// kMaxLoadChannels-1): set when a channel was out of step with the shared sample
-// clock at capture (open question #3). It does not change the record size, so the
-// on-SD format is unchanged; the converter surfaces flagged rows.
-constexpr std::uint8_t kTensionSyncFault = 1u << 7;
-
-// One synchronised load sample from a TENSION node (ADS1220, up to 5 channels).
+// One load-sample FRAME from a TENSION node (ADS1220, up to 5 channels). Rev B
+// (12 Dec 2026): the CLK pins are tied to ground, so each ADS1220 runs on its own
+// internal oscillator and fires its own DRDY — the channels are NOT clock-locked.
+// Each channel therefore carries its OWN timestamp, captured at that channel's
+// DRDY edge, stored as a signed microsecond OFFSET from the frame base t_s
+// (ch_dt_us[c]); the absolute edge time is t_s + ch_dt_us[c]*1e-6. t_s is the
+// frame base (the sample-tick time) and is what the trigger engine uses for
+// timing/ordering. The logger writes ONE per-channel record per reading
+// (channel, edge t_us, kN) — see core/log_format.h LoadSample — so the on-SD
+// stream carries a channel number + timestamp per reading, and tools/adr2csv.py
+// resamples the per-channel series onto one time grid. The µs offset (vs a full
+// double per channel) keeps the ring/pre-trigger footprint modest while holding
+// 1 µs resolution — the log's own resolution.
 struct TensionSample {
-  double t_s = 0.0;                             // UTC seconds, common timebase
+  double t_s = 0.0;                             // frame base (sample-tick time), UTC s
+  std::int32_t ch_dt_us[kMaxLoadChannels] = {0, 0, 0, 0, 0};  // per-channel edge offset (µs)
   float kN[kMaxLoadChannels] = {0, 0, 0, 0, 0}; // per-channel tension (kN)
   std::uint16_t seq = 0;                        // per-node sequence (wraps)
   std::uint8_t channel_count = 0;               // active channels in kN[]
-  std::uint8_t flags = 0;                       // bits 0..n-1 valid; bit 7 sync fault
+  std::uint8_t flags = 0;                       // bits 0..n-1 valid
 };
 
 // Low-rate GNSS record (logged as its own record type, not on the fast path).

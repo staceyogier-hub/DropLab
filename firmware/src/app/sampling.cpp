@@ -49,12 +49,13 @@ ADIS_DMAMEM RingBuffer<SampleT, config::kRingCapacity> g_ring;
 // The rolling PRETRIGGER_S history window (consumer context only). Also in RAM2.
 ADIS_DMAMEM PreTrigger<SampleT, config::kPretriggerCapacity> g_pretrigger;
 
-// Convert a role-typed sample to the flat channel-float array the log format
-// stores. Returns the channel count.
+std::int64_t sampleTimeUs(const SampleT& s) {
+  return static_cast<std::int64_t>(std::llround(s.t_s * 1.0e6));
+}
+
+#if ADIS_ROLE != ADIS_ROLE_TENSION
+// Convert a motion sample to the flat channel-float array the log format stores.
 std::uint16_t extractChannels(const SampleT& s, float* out) {
-#if ADIS_ROLE == ADIS_ROLE_TENSION
-  for (std::uint16_t c = 0; c < kChannelCount; ++c) out[c] = s.kN[c];
-#else
   out[0] = s.hg_g[0];
   out[1] = s.hg_g[1];
   out[2] = s.hg_g[2];
@@ -65,18 +66,27 @@ std::uint16_t extractChannels(const SampleT& s, float* out) {
   out[7] = s.gyro_dps[1];
   out[8] = s.gyro_dps[2];
   out[9] = s.alt_m;
-#endif
   return kChannelCount;
 }
-
-std::int64_t sampleTimeUs(const SampleT& s) {
-  return static_cast<std::int64_t>(std::llround(s.t_s * 1.0e6));
-}
+#endif
 
 bool writeSample(LogWriter& writer, const SampleT& s) {
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  // Rev B: one record PER CHANNEL, each with its own DRDY-edge timestamp
+  // (t_s + ch_dt_us[c]). The ADS1220s are not clock-locked, so there is no single
+  // row timestamp — adr2csv resamples the per-channel series onto one grid.
+  const std::int64_t base_us = sampleTimeUs(s);
+  bool ok = true;
+  for (std::uint8_t c = 0; c < s.channel_count && c < kMaxLoadChannels; ++c) {
+    const std::int64_t t_us = base_us + static_cast<std::int64_t>(s.ch_dt_us[c]);
+    if (!writer.writeLoadSample(t_us, c, s.seq, s.kN[c])) { ok = false; break; }
+  }
+  return ok;
+#else
   float ch[kChannelCount];
   const std::uint16_t n = extractChannels(s, ch);
   return writer.writeSample(sampleTimeUs(s), ch, n, s.seq, s.flags);
+#endif
 }
 
 }  // namespace
@@ -110,6 +120,12 @@ void Sampler::onSampleTick(std::uint64_t tick) {
         s.kN[c] = kN;
         s.flags = static_cast<std::uint8_t>(s.flags | (1u << c));
       }
+      // Each channel's DRDY edge offset from this tick (Rev B: independent
+      // oscillators). 0 when the edges are treated as coincident.
+      const double edge_s = s.t_s + in_.load->edgeOffsetS(c);
+      s.ch_dt_us[c] = static_cast<std::int32_t>(
+          std::llround((edge_s - s.t_s) * 1.0e6));
+      rate_meter_.sample(c, edge_s);  // measure this channel's real rate
     }
   }
 #else
@@ -173,6 +189,10 @@ std::size_t Sampler::drainToWriter(LogWriter& writer) {
 
 void Sampler::describeChannels(logfmt::HeaderInfo& h) const {
   h.channel_count = kChannelCount;
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  // TENSION logs per-channel LoadSample records, not one Sample per row.
+  h.sample_rec_size = logfmt::kLoadSampleRecordSize;
+#endif
   for (std::uint16_t c = 0; c < kChannelCount; ++c) {
     std::strncpy(h.channel_names[c], kChannelNames[c], logfmt::kNameLen);
     h.channel_names[c][logfmt::kNameLen] = '\0';
@@ -181,6 +201,15 @@ void Sampler::describeChannels(logfmt::HeaderInfo& h) const {
 
 const char* Sampler::channelName(std::uint16_t index) {
   return index < kChannelCount ? kChannelNames[index] : "";
+}
+
+float Sampler::channelRateHz(std::uint16_t channel) const {
+#if ADIS_ROLE == ADIS_ROLE_TENSION
+  return rate_meter_.rateHz(static_cast<std::uint8_t>(channel));
+#else
+  (void)channel;
+  return 0.0f;
+#endif
 }
 
 std::uint32_t Sampler::overruns() const { return g_ring.overruns(); }

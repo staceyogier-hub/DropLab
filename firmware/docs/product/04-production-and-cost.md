@@ -18,6 +18,19 @@ modelled at **1 / 25–100 / 250–1000+**.
 > Treat every figure as a starting point to quote back to vendors, not a committed
 > cost. Confidence tags: **[High] / [Medium] / [Low]**. Currency is USD for parts,
 > AUD for NRE/labour (as sourced), stated per line.
+>
+> **Design status update (Rev B, 2026‑12‑12).** An **ADR Rev B hardware
+> design‑of‑record now exists** — a KiCad schematic (`ADR_RevB.kicad_sch` + exported
+> PDF), a PCB layout (`ADR_RevB.kicad_pcb`, DRC run), a **BOM** (`ADR_RevB_BOM.csv`),
+> a **pick‑and‑place / CPL** (`ADR_RevB_CPL.csv`), a parts list and an **enclosure
+> design guide**, plus the Sync Master and a separate **charge‑distribution board
+> (CDB)**. This retires most of the **Option‑A carrier *design* NRE** below (the
+> schematic + layout + footprints are done); what remains is **Gerber/fab‑drawing
+> export** (not yet in the package), prototype **fab + assembly**, and
+> **bring‑up** (`docs/hardware-day.md`). The design uses the **Olimex BB‑ADS1220**
+> load breakout (CLK grounded → each ADS1220 on its internal oscillator) — see §3/§4.
+> The design files live with the hardware project, not in this firmware repo (only
+> `hardware/ADR_RevB_teensy_pinmap.csv` is mirrored here).
 
 ---
 
@@ -42,7 +55,10 @@ than pure BOM arithmetic would. *(Medium)*
 
 ### Option A — Keep the Teensy 4.1 + sensor breakouts on a custom carrier
 - **NRE:** carrier PCB (2–4 layer) + footprints only. *ESTIMATE AUD 3k–12k* design,
-  1–2 spins. *(Medium)*
+  1–2 spins. *(Medium)* — **Rev B update:** the carrier **design** (schematic + PCB
+  layout + BOM + placement + enclosure guide) now **exists** (see the Design‑status
+  note at the top), so the *design* share of this NRE is largely retired; fab,
+  assembly and bring‑up remain.
 - **Firmware port cost: zero** — the existing PlatformIO/Teensy‑core firmware runs
   as‑is. *(High)*
 - **RF:** none laid out — RFM95W and NEO‑M9N keep their own matching/antenna, so no
@@ -120,6 +136,10 @@ all ESTIMATE (Dec 2026 distributor listings).
 vs ~$5–9 HopeRF‑direct/volume). This is the least‑certain line and a real sourcing
 decision — see §4. *(Needs‑verification)*
 
+The proto ADS1220 line is the **Olimex BB‑ADS1220** breakout (the Rev B load
+breakout; ~$16–18/ea, re‑quote against Olimex); the productionised columns are the
+bare ADS1220 IC. *(Needs‑verification)*
+
 Adding per‑board (from §3.1 below): PCB ~$1–15, assembly ~$1.5–3 (vol), enclosure
 ~$3–15 (vol) → **all‑in productionised ADR ≈ $115–145 @100, ≈ $100–125 @1000**
 (3× ADS1220), vs **~$320–400 all‑in for a one‑off prototype**.
@@ -178,7 +198,8 @@ capacity‑specific prices Needs‑verification)*
    saves ~$18–20/unit but needs the full custom‑board NRE in §2 — pays back only in
    the thousands.
 3. **Minimise ADS1220 count** (only the channels truly needed) and buy the **bare IC
-   from LCSC (~$2.27 @1k)** vs ProtoCentral breakouts (~$15–18) — ~$12–15/channel.
+   from LCSC (~$2.27 @1k)** vs the **Olimex BB‑ADS1220** breakout used in Rev B
+   (~$15–18 — re‑quote against Olimex/distributor) — ~$12–15/channel.
 4. **Source RFM95W + passives from LCSC/HopeRF‑direct**, not Western distributors
    (the RFM95W spread is $5–41) — the single most movable, least‑certain line.
 5. **Substitute where spec allows** — cheaper RTC if the TCXO isn't essential;
@@ -228,8 +249,9 @@ the essentials, all tailored to the final build and procurement path:
   altitude, 501.7/502.7 temperature, 507.6 humidity**; possibly 503.7, 506.6, 510.7,
   509.7, 513.8, 520.5. Levels should bound the ±200 g regime the device records.
   *(High framing / level tailoring NEEDS VERIFICATION)*
-- **EMC — MIL‑STD‑461 (G widely used; H dated 2026‑04‑17 cited — NEEDS
-  VERIFICATION)** applied via MIL‑STD‑464 **only if the programme imposes it**. A
+- **EMC — MIL‑STD‑461** (rev **G** in wide use; rev **H released 2026‑04‑17**;
+  which revision a given programme imposes still NEEDS VERIFICATION) applied via
+  MIL‑STD‑464 **only if the programme imposes it**. A
   battery‑powered standalone instrument with no wired aircraft interface may not need
   full 461; carried inside an aircraft, the platform authority may impose its limits
   (RE102/RS103 likely; CS/CE often N/A). **Do cheap FCC Part 15 / CISPR‑class

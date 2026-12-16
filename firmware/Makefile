@@ -6,6 +6,7 @@
 #   make roundtrip   build the capture generator and run the adr2csv round-trip
 #   make resample    adr2csv uniform-resample + measured-rate test (2% fast/slow)
 #   make pins        cross-check every firmware pin vs the KiCad connection CSVs
+#                    (Rev A connection lists AND the Rev B teensy pinmap)
 #   make report-selftest  run the bench report (tools/adr_report.py) self-test
 #   make demo        produce a sample 5 s / 5-channel TENSION CSV (demo/)
 #   make size        build and print flash/RAM usage per firmware image
@@ -46,8 +47,13 @@ resample:
 endtoend:
 	$(PY) tools/test_end_to_end.py
 
+# Rev A connection-list cross-check (node + master), the Rev B pinmap gate (node
+# vs hardware/ADR_RevB_teensy_pinmap.csv), and the ADS1220 clock-pin gate (the
+# default build must leave pin 33 undriven): any failing fails the build.
 pins:
 	$(PY) tools/test_pins.py
+	$(PY) tools/test_pins_revb.py
+	$(PY) tools/test_ads1220_clock.py
 
 report-selftest:
 	$(PY) tools/adr_report.py --selftest

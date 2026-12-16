@@ -60,22 +60,31 @@ constexpr std::uint8_t kLoadAdcCs0 = 14;
 constexpr std::uint8_t kLoadAdcDrdy0 = 15;       // channel-0 DRDY: the sample clock
 constexpr std::uint8_t kLoadAdcCs[5] = {14, 16, 17, 20, 21};
 
-// Sample-clock wiring (open question #3, resolved — see CLAUDE.md):
-//  * PREFERRED: one common external clock on all five ADS1220 CLK pins, driven
-//    from kLoadAdcClkOut (FlexPWM, target ~4.096 MHz). Channel-0 DRDY (pin 15) is
-//    the shared sample clock; all five are read in that one interrupt.
-//  * FALLBACK (-D ADIS_ADS1220_INTERNAL_CLOCK): internal oscillators, one DRDY
-//    line per device (kLoadAdcDrdy[]), each read/timestamped on its own edge.
-// All of these pin choices and the CLK-pin availability are UNVERIFIED.
-constexpr std::uint8_t kLoadAdcClkOut = 33;              // FlexPWM external clock out
-constexpr std::uint8_t kLoadAdcDrdy[5] = {15, 23, 24, 25, 28};  // fallback per-device DRDY
+// Sample-clock wiring (Rev B, reconciled 12 Dec 2026 — see CLAUDE.md / config.h):
+//  * DEFAULT (Rev B): every ADS1220 CLK pin is tied to ground (R26 = 0 Ω fitted),
+//    so each device runs on its OWN internal oscillator. There is NO shared clock;
+//    each channel is read + timestamped on its OWN DRDY edge (kLoadAdcDrdy[]).
+//    Pin 33 (ADC_CLK_T) is a SPARE — nothing drives it; it stays input/high-Z.
+//  * OPT-IN (-D ADIS_ADS1220_SHARED_CLOCK): a common external clock on all five
+//    CLK pins driven from kLoadAdcClkOut (FlexPWM). OFF by default; UNVERIFIED
+//    (CLK-pin availability on the Olimex BB-ADS1220 and achieved frequency).
+constexpr std::uint8_t kLoadAdcClkOut = 33;              // spare on Rev B; driven only in the opt-in shared-clock build
+constexpr std::uint8_t kLoadAdcDrdy[5] = {15, 23, 24, 25, 28};  // per-device DRDY (one per channel)
 
 // --- I2C bus (Wire): SDA 18 / SCL 19 ---
 constexpr std::uint8_t kI2cSda = 18;
 constexpr std::uint8_t kI2cScl = 19;
-// BMP390 barometer and DS3231 RTC share this bus (addresses set in drivers).
+// Barometer + RTC + (Rev B) magnetometer share this bus (addresses set in drivers):
+//   * Barometer  — Rev A: BMP390;   Rev B: LPS22HH  (I2C 0x5D)  [driver TBD]
+//   * RTC        — Rev A: DS3231SN;  Rev B: DS3231MZ (SOIC-8)    [driver TBD]
+//   * Magnetometer — Rev B ONLY: LIS3MDL (I2C 0x1C). STRUCT/CANOPY roles; its own
+//     record type, never fused into attitude; its absence is not a fault. [TBD]
+// The Rev B part identities and I2C addresses are UNVERIFIED (no driver yet; no
+// register value is invented — Rule 11).
 
-// --- GNSS (NEO-M9N) on Serial1: RX 0 / TX 1 @ 38400, 1PPS on pin 5 ---
+// --- GNSS on Serial1: RX 0 / TX 1 @ 38400, 1PPS on pin 5 ---
+// Rev A: u-blox NEO-M9N. Rev B: u-blox MAX-M10S with V_BCKP left open, so every
+// power-up is a COLD start (no battery-backed ephemeris/hot-start). UNVERIFIED.
 constexpr std::uint8_t kGnssRx = 0;
 constexpr std::uint8_t kGnssTx = 1;
 constexpr std::uint8_t kGnssPps = 5;
@@ -87,6 +96,19 @@ constexpr std::uint8_t kBatterySense = 22;  // A8 / pin 22, 2:1 divider, 1S2P 18
 // Wired trigger INPUT from the Sync Master's open-drain TRIG_OUT (net TRIG_IN).
 // Active-low; configured INPUT_PULLUP so it idles HIGH when nothing is plugged in.
 constexpr std::uint8_t kTrigIn = 3;
+
+// --- Dock / charge sense (Rev B carrier, 12 Dec 2026) ---
+// Both are ACTIVE-LOW, open-drain with pull-ups, so they idle HIGH; read with
+// INPUT_PULLUP. (Rev B teensy pinmap: CHG_STAT = pin 4, DOCK_DET = pin 8.)
+//   * kChargeStatus (pin 4): BQ24074 charge-status. LOW = charging in progress;
+//     a ~2 Hz flash (LOW pulsing) signals a charger safety-timer fault.
+//   * kDockDetect (pin 8): dock / charge-power detect. LOW = charge power present
+//     (node docked), so the node must NOT arm and the transmitter is inhibited —
+//     a docked node is on/near charge in the aircraft or handling area. The
+//     active-low→docked logic and the transmit-inhibit-while-docked rule live in
+//     core/dock_state.h (host-tested). UNVERIFIED on hardware.
+constexpr std::uint8_t kChargeStatus = 4;   // BQ24074 CHG_STAT, active-low
+constexpr std::uint8_t kDockDetect = 8;     // dock-power detect, active-low (LOW = docked)
 
 // SD card: Teensy 4.1 built-in SDIO socket (SdFat BUILTIN_SDCARD) — no pin here.
 

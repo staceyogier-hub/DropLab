@@ -32,6 +32,7 @@ enum class RecordType : std::uint8_t {
   Trigger = 2,
   TimeState = 3,
   WriteLatency = 4,
+  LoadSample = 5,  // one TENSION channel's reading (channel + its own timestamp)
 };
 
 // Fixed record sizes (bytes).
@@ -39,12 +40,18 @@ enum class RecordType : std::uint8_t {
 //   Trigger     : type(1) source(1) seq(2) t_us(8) value(4)
 //   TimeState   : type(1) state(1) source(1) rsvd(1) t_us(8) est_err_us(8) rsvd(4)
 //   WriteLatency: type(1) rsvd(1) burst_count(2) t_us(8) max_write_us(4)
+//   LoadSample  : type(1) channel(1) seq(2) t_us(8) value_kN(4)
+// A TENSION node (Rev B) logs LoadSample records — one per channel reading, each
+// with the channel's OWN DRDY-edge timestamp (the ADS1220s are not clock-locked)
+// — instead of the all-channels-share-one-timestamp Sample record. The header's
+// sample_rec_size then holds kLoadSampleRecordSize (see HeaderInfo).
 constexpr std::size_t sampleRecordSize(std::uint16_t channel_count) {
   return 12 + 4u * channel_count;
 }
 constexpr std::size_t kTriggerRecordSize = 16;
 constexpr std::size_t kTimeStateRecordSize = 24;
 constexpr std::size_t kWriteLatencyRecordSize = 16;
+constexpr std::size_t kLoadSampleRecordSize = 16;
 
 // In-memory view of the header (not the wire layout).
 struct HeaderInfo {
@@ -52,7 +59,11 @@ struct HeaderInfo {
   std::uint32_t firmware_version = 0;   // (major<<16)|(minor<<8)|patch
   std::uint16_t role = 0;               // ADIS_ROLE_*
   std::uint16_t channel_count = 0;
-  std::uint32_t row_rate_hz = 0;
+  std::uint32_t row_rate_hz = 0;        // NOMINAL row rate (Hz)
+  // On-SD record size for this role's per-sample record. 0 => auto
+  // (sampleRecordSize(channel_count)); a TENSION node sets kLoadSampleRecordSize
+  // because it logs per-channel LoadSample records, not one Sample per row.
+  std::uint16_t sample_rec_size = 0;
   std::uint8_t time_source = 0;         // Timebase::State at capture start
   bool calibration_in_use = false;
   std::int64_t start_utc_us = 0;
@@ -67,6 +78,12 @@ struct HeaderInfo {
   // motion channels and for an uncalibrated capture. kN = (raw-zero)*scale.
   std::int32_t cal_zero[kMaxChannels] = {0};   // raw ADC count at zero load
   float cal_scale[kMaxChannels] = {0};         // kN per count; 0 => not calibrated
+  // Per-channel MEASURED sample rate (Hz) at capture time (Rev B: the ADS1220s
+  // run on independent internal oscillators, so each channel has its own rate).
+  // Replaces the old shared-clock "out of step" cross-check. 0 => not measured;
+  // tools/adr2csv.py also recomputes the rate from the logged per-channel
+  // timestamps and reports both. Lives in previously-reserved header space.
+  float channel_rate_hz[kMaxChannels] = {0};
 };
 
 // In-memory view of the footer.
@@ -96,6 +113,12 @@ std::size_t serialiseSample(std::int64_t t_us, const float* channels,
                             std::uint16_t channel_count, std::uint16_t seq,
                             std::uint8_t flags, std::uint8_t* out,
                             std::size_t out_cap);
+
+// One LoadSample record of kLoadSampleRecordSize bytes: a single TENSION channel's
+// reading (channel index, its own DRDY-edge timestamp t_us, value in kN).
+std::size_t serialiseLoadSample(std::int64_t t_us, std::uint8_t channel,
+                                std::uint16_t seq, float kN, std::uint8_t* out,
+                                std::size_t out_cap);
 
 // One trigger record of kTriggerRecordSize bytes.
 std::size_t serialiseTrigger(std::int64_t t_us, std::uint8_t source,

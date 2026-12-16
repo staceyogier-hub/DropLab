@@ -30,6 +30,10 @@ class LogWriter {
   bool writeSample(std::int64_t t_us, const float* channels,
                    std::uint16_t channel_count, std::uint16_t seq,
                    std::uint8_t flags);
+  // One TENSION channel reading with its own DRDY-edge timestamp. Counted as a
+  // sample (sampleCount()), so one 5-channel frame contributes five.
+  bool writeLoadSample(std::int64_t t_us, std::uint8_t channel,
+                       std::uint16_t seq, float kN);
   bool writeTrigger(std::int64_t t_us, std::uint8_t source, std::uint16_t seq,
                     float value);
   // Persist a timebase state change (Rule 6): state + estimated error.

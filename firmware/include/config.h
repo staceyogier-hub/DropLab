@@ -243,26 +243,38 @@ constexpr std::uint32_t kBeaconLogPeriodMs = 60'000;
 constexpr float kMasterLowBatteryVolts = 3.3f;  // Sync Master low-battery warning
 constexpr std::uint32_t kTriggerPulseMs = 50;    // wired trigger output pulse (pin 6)
 
-// --- ADS1220 sample clocking (open question #3, resolved — see CLAUDE.md) ---
-// Force nodes clock each row off the ADS1220 DRDY edge, NOT an IntervalTimer tick.
-// PREFERRED: a common external clock on every ADS1220 CLK pin from
-// pins::kLoadAdcClkOut (FlexPWM). The ADS1220 data rate scales with its clock, so
-// at the target external clock the nominal row rate is kSampleRateHz; the ACHIEVED
-// FlexPWM frequency and the resulting measured rate must be stated (UNVERIFIED).
-constexpr double kAds1220ExtClockTargetHz = 4'096'000.0;  // TI nominal fCLK; range UNVERIFIED
-#if defined(ADIS_ADS1220_INTERNAL_CLOCK)
-constexpr bool kAds1220ExternalClock = false;  // fallback: internal osc + per-device DRDY
+// --- ADS1220 sample clocking (Rev B hardware, reconciled 12 Dec 2026) --------
+// The Rev B carrier ties every ADS1220 CLK pin to ground (R26 = 0 Ω FITTED, R25
+// DNP — ADR_RevB BOM/README), so each load-cell ADC runs on its OWN internal
+// oscillator (TI nominal 4.096 MHz, ~±2 % part-to-part). There is NO shared ADC
+// clock, and Teensy pin 33 (ADC_CLK_T, pins::kLoadAdcClkOut) is a SPARE: in the
+// default build nothing drives it and it stays an input / high-impedance.
+//
+// Because the oscillators are independent, every TENSION channel runs at its own
+// rate and is read + timestamped on its OWN DRDY edge (pins 15/23/24/25/28). The
+// log carries a per-channel timestamp per reading (log_format LoadSample record)
+// and tools/adr2csv.py resamples the channels onto one time grid. The per-channel
+// MEASURED sample rate is written into the file header (core/channel_rate.h),
+// REPLACING the old shared-clock once-a-second "out of step" cross-check.
+//
+// The shared-external-clock variant (fit R25, remove R26 — "never both", per the
+// ADR_RevB README) is kept ONLY as an opt-in build behind ADIS_ADS1220_SHARED_CLOCK;
+// it would drive pin 33 from the Teensy FlexPWM. It is OFF by default on Rev B and
+// remains UNVERIFIED (CLK-pin availability on the Olimex BB-ADS1220, the achieved
+// FlexPWM frequency, and whether the ADS1220 needs a register setting to accept an
+// external clock are all open datasheet questions — Rule 11).
+#if defined(ADIS_ADS1220_SHARED_CLOCK)
+constexpr bool kAds1220ExternalClock = true;   // opt-in: shared ext clock on pin 33
 #else
-constexpr bool kAds1220ExternalClock = true;   // preferred: shared ext clock + channel-0 DRDY
+constexpr bool kAds1220ExternalClock = false;  // Rev B DEFAULT: internal osc, pin 33 spare
 #endif
+// FlexPWM target for the opt-in shared-clock build only; range UNVERIFIED.
+constexpr double kAds1220ExtClockTargetHz = 4'096'000.0;  // TI nominal fCLK
 // After a RESET the device needs a short settle before the first WREG (datasheet).
 constexpr std::uint32_t kAds1220ResetDelayUs = 500;  // UNVERIFIED on hardware
-// Reading every active channel inside the channel-0 DRDY interrupt must leave at
-// least this fraction of the row period free (open question #3 budget check).
+// In the opt-in shared-clock build, reading every channel inside the channel-0
+// DRDY interrupt must leave at least this fraction of the row period free.
 constexpr float kAds1220MaxReadDutyFraction = 0.5f;  // >= 50% of the period stays free
-// Per-second data-ready cross-check: if a channel is out of step with channel 0
-// by more than this many expected edges, flag the rows and raise a fault.
-constexpr std::uint8_t kAds1220SyncMissTolerance = 1;
 
 // The ISR->main ring only needs to cover SD write-latency bursts, so it is
 // small; the rolling pre-trigger HISTORY is held separately (see
