@@ -1,0 +1,19 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Editor / IDE
+.vscode/
+.cache/
+*.swp
+
+# Generated host artefacts (capture generator + demo CSV)
+/demo/
+tools/make_capture
+*.bin
+*.expected
+
+# Python bytecode (host tools)
+__pycache__/
+*.pyc
